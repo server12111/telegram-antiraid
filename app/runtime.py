@@ -21,6 +21,7 @@ from aiogram.methods import (
     ApproveChatJoinRequest,
     BanChatMember,
     CreateChatInviteLink,
+    LeaveChat,
     UnbanChatMember,
 )
 
@@ -45,6 +46,7 @@ class TelegramRateLimit(BaseRequestMiddleware):
                     ApproveChatJoinRequest,
                     BanChatMember,
                     CreateChatInviteLink,
+                    LeaveChat,
                     UnbanChatMember,
                 ),
             ):
@@ -187,6 +189,16 @@ async def cleanup(db: Database, settings: Settings) -> None:
             now=int(time()),
         )
         await execute(
+            connection,
+            "DELETE FROM chat_disconnect_confirmations WHERE expires_at<=:now",
+            now=int(time()),
+        )
+        await execute(
+            connection,
+            "DELETE FROM disconnected_chats WHERE disconnected_at<:cutoff",
+            cutoff=int(time()) - 2 * DAY,
+        )
+        await execute(
             connection, "DELETE FROM scan_jobs WHERE created_at<:cutoff", cutoff=cutoff
         )
         await execute(
@@ -219,6 +231,10 @@ async def cleanup(db: Database, settings: Settings) -> None:
                 path.unlink(missing_ok=True)
         except FileNotFoundError:
             continue
+        except OSError as issue:
+            logger.warning(
+                "Could not remove an expired report (%s)", type(issue).__name__
+            )
 
 
 async def background(db, bot, scanner, settings) -> None:

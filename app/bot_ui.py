@@ -20,7 +20,15 @@ from aiogram.types import (
 
 from app.campaigns import campaigns, create_campaign, revoke_campaign
 from app.challenges import approve_request
-from app.chats import Denied, connect_chat, invalidate_chat_reviews, require_admin
+from app.chats import (
+    Denied,
+    cancel_disconnect,
+    connect_chat,
+    disconnect_chat,
+    invalidate_chat_reviews,
+    prepare_disconnect,
+    require_admin,
+)
 from app.config import Settings
 from app.database import Database, execute
 from app.moderation import Moderation
@@ -459,7 +467,7 @@ async def navigate(
         "cluster",
     }:
         await scan_menu(query, db, settings, chat_id, actor, action, tail, back)
-    elif action in {"settings", "mode", "toggle", "disconnect", "purge"}:
+    elif action in {"settings", "mode", "toggle", "disconnect", "purge", "cancelpurge"}:
         await settings_menu(query, db, bot, settings, chat, actor, action, tail, back)
     elif action in {"ban", "remove", "unban"}:
         raise Denied("Кнопка устарела. Откройте список проверок или повторите /unban.")
@@ -541,8 +549,13 @@ async def scan_menu(query, db, settings, chat, actor, action, tail, back) -> Non
     if action == "export":
         if summary["status"] != "done":
             raise Denied("Экспорт доступен после завершения.")
-        path = await asyncio.to_thread(save_report, settings.reports_dir, summary)
-        await query.message.answer_document(FSInputFile(path))
+        try:
+            path = await asyncio.to_thread(save_report, settings.reports_dir, summary)
+            await query.message.answer_document(FSInputFile(path))
+        except OSError as issue:
+            raise Denied(
+                "Не удалось прочитать или записать CSV в /app/data/reports."
+            ) from issue
         return
     if action in {"clusters", "profiles"}:
         cluster_buttons = []
@@ -638,24 +651,37 @@ async def settings_menu(
 ) -> None:
     chat_id = chat["id"]
     if action == "disconnect":
+        token = await prepare_disconnect(db, bot, chat_id, actor)
         await display(
             query,
-            "Отключить чат и удалить его историю, настройки и отчёты?",
-            keyboard([("Удалить данные чата", f"purge:{chat_id}")], back),
+            f"Отключить «{chat['title']}» ({chat_id}) и удалить историю, настройки и отчёты?\n"
+            "Подтверждение действует 3 минуты.",
+            keyboard(
+                [
+                    ("Отключить и удалить", f"purge:{chat_id}:{token}"),
+                    ("Отмена", f"cancelpurge:{chat_id}:{token}"),
+                ]
+            ),
         )
         return
-    if action == "purge":
-        admin = await require_admin(bot, chat_id, actor)
-        if admin.status != "creator":
-            raise Denied("Удалить данные чата может его владелец.")
-        snapshot = await db.rows(
-            "SELECT id FROM scan_jobs WHERE chat_id=:chat", chat=chat_id
+    if action in {"purge", "cancelpurge"}:
+        if len(tail) != 1:
+            raise Denied("Кнопка устарела. Заново откройте настройки чата.")
+        if action == "cancelpurge":
+            await cancel_disconnect(db, chat_id, actor, tail[0])
+            await display(query, "Отключение отменено.", keyboard(back))
+            return
+        result = await disconnect_chat(
+            db, bot, chat_id, actor, tail[0], settings.reports_dir
         )
-        await bot.leave_chat(chat_id)
-        await db.write("DELETE FROM chats WHERE id=:chat", chat=chat_id)
-        for job in snapshot:
-            (settings.reports_dir / f"scan-{job['id']}.csv").unlink(missing_ok=True)
-        await display(query, "Чат отключён, записи и отчёты удалены.", MAIN_MENU)
+        text = "Чат отключён. Записи удалены из SQLite."
+        if result.reports_removed:
+            text += " CSV-отчёты удалены."
+        else:
+            text += " Удаление оставшихся CSV будет повторено при уборке."
+        if not result.left_chat:
+            text += " Проверьте в Telegram, вышел ли бот из чата."
+        await display(query, text, MAIN_MENU)
         return
     if action in {"mode", "toggle"}:
         if action == "mode" and len(tail) == 1 and tail[0] in MODES:

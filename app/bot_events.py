@@ -42,10 +42,16 @@ def event_router() -> Router:
             async with db.transaction() as connection:
                 await invalidate_chat_reviews(connection, event.chat.id)
             return
-        if event.from_user.is_bot:
+        if event.from_user.is_bot or event.old_chat_member.status in ADMINS:
             return
         try:
-            await connect_chat(db, bot, event.from_user.id, event.chat)
+            await connect_chat(
+                db,
+                bot,
+                event.from_user.id,
+                event.chat,
+                event_at=int(event.date.timestamp()),
+            )
             await bot.send_message(
                 event.from_user.id,
                 "Чат подключён. Откройте /start для настройки и DeepScan.",

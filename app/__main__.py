@@ -53,6 +53,9 @@ async def run(settings: Settings, *, check_storage: bool) -> None:
                 UPDATE moderation_confirmations SET consumed_at=unixepoch() WHERE consumed_at IS NULL
             """)
             await connection.exec_driver_sql(
+                "DELETE FROM chat_disconnect_confirmations"
+            )
+            await connection.exec_driver_sql(
                 "UPDATE campaign_requests SET status='unknown' WHERE status='pending'"
             )
         token = settings.bot_token.get_secret_value()

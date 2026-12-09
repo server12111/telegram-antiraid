@@ -1,20 +1,35 @@
+import asyncio
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from secrets import token_urlsafe
 from time import time
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramMigrateToChat,
     TelegramNotFound,
 )
 
-from app.database import Database, execute
+from app.database import Database, execute, rows
 
 ADMINS = {"creator", "administrator"}
+DISCONNECT_CONFIRMATION_SECONDS = 180
+logger = logging.getLogger(__name__)
 
 
 class Denied(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class DisconnectResult:
+    left_chat: bool
+    reports_removed: bool
 
 
 def member_present(member) -> bool:
@@ -86,6 +101,11 @@ async def deactivate_chat(db: Database, chat_id: int) -> None:
         await invalidate_chat_reviews(connection, chat_id)
         await execute(
             connection,
+            "DELETE FROM chat_disconnect_confirmations WHERE chat_id=:chat",
+            chat=chat_id,
+        )
+        await execute(
+            connection,
             """
             UPDATE scan_progress SET revision=revision+1 WHERE job_id IN (
                 SELECT id FROM scan_jobs WHERE chat_id=:chat AND status IN ('queued','running')
@@ -103,12 +123,123 @@ async def deactivate_chat(db: Database, chat_id: int) -> None:
         )
 
 
-async def connect_chat(db: Database, bot: Bot, user: int, chat) -> None:
+async def prepare_disconnect(db: Database, bot: Bot, chat: int, actor: int) -> str:
+    await _require_owner(bot, chat, actor)
+    token = token_urlsafe(18)
+    changed = await db.write(
+        """
+        INSERT INTO chat_disconnect_confirmations(chat_id,actor_id,token,expires_at)
+        SELECT id,:actor,:token,:expires FROM chats WHERE id=:chat
+        ON CONFLICT(chat_id) DO UPDATE SET actor_id=excluded.actor_id,token=excluded.token,expires_at=excluded.expires_at
+    """,
+        chat=chat,
+        actor=actor,
+        token=token,
+        expires=int(time()) + DISCONNECT_CONFIRMATION_SECONDS,
+    )
+    if not changed:
+        raise Denied("Чат уже отключён.")
+    return token
+
+
+async def cancel_disconnect(db: Database, chat: int, actor: int, token: str) -> None:
+    await db.write(
+        """
+        DELETE FROM chat_disconnect_confirmations WHERE chat_id=:chat AND actor_id=:actor AND token=:token
+    """,
+        chat=chat,
+        actor=actor,
+        token=token,
+    )
+
+
+async def disconnect_chat(
+    db: Database, bot: Bot, chat: int, actor: int, token: str, reports_dir: Path
+) -> DisconnectResult:
+    await _require_owner(bot, chat, actor)
+    async with db.transaction() as connection:
+        now = int(time())
+        confirmed = await execute(
+            connection,
+            """
+            DELETE FROM chat_disconnect_confirmations WHERE chat_id=:chat AND actor_id=:actor AND token=:token
+            AND expires_at>:now
+        """,
+            chat=chat,
+            actor=actor,
+            token=token,
+            now=now,
+        )
+        if not confirmed.rowcount:
+            raise Denied("Подтверждение истекло, отменено или уже использовано.")
+        reports = await rows(
+            connection, "SELECT id FROM scan_jobs WHERE chat_id=:chat", chat=chat
+        )
+        await execute(
+            connection,
+            """
+            INSERT INTO disconnected_chats VALUES(:chat,:now) ON CONFLICT(chat_id)
+            DO UPDATE SET disconnected_at=excluded.disconnected_at
+        """,
+            chat=chat,
+            now=now,
+        )
+        await execute(connection, "DELETE FROM chats WHERE id=:chat", chat=chat)
+
+    reports_removed = await asyncio.to_thread(
+        _remove_reports, reports_dir, [r["id"] for r in reports]
+    )
+    try:
+        left_chat = await bot.leave_chat(chat)
+    except (TelegramAPIError, ClientDecodeError, OSError, TimeoutError) as issue:
+        logger.warning(
+            "Telegram chat exit was not confirmed (%s)", type(issue).__name__
+        )
+        left_chat = False
+    return DisconnectResult(left_chat, reports_removed)
+
+
+def _remove_reports(directory: Path, scan_ids: list[int]) -> bool:
+    removed = True
+    for scan_id in scan_ids:
+        try:
+            (directory / f"scan-{scan_id}.csv").unlink(missing_ok=True)
+        except OSError as issue:
+            logger.warning(
+                "Could not remove a disconnected chat report (%s)", type(issue).__name__
+            )
+            removed = False
+    return removed
+
+
+async def _require_owner(bot: Bot, chat: int, actor: int) -> None:
+    admin = await require_admin(bot, chat, actor)
+    if admin.status != "creator":
+        raise Denied("Удалить данные чата может его владелец.")
+
+
+async def connect_chat(
+    db: Database, bot: Bot, user: int, chat, *, event_at: int | None = None
+) -> None:
     await require_admin(bot, chat.id, user)
     if chat.type not in {"channel", "group", "supergroup"}:
         raise Denied("Поддерживаются каналы и группы.")
     now = int(time())
     async with db.transaction() as connection:
+        if event_at is not None and await rows(
+            connection,
+            """
+            SELECT 1 FROM disconnected_chats WHERE chat_id=:chat AND disconnected_at>=:event_at
+        """,
+            chat=chat.id,
+            event_at=event_at,
+        ):
+            raise Denied("Чат отключён после этого обновления Telegram.")
+        await execute(
+            connection,
+            "DELETE FROM disconnected_chats WHERE chat_id=:chat",
+            chat=chat.id,
+        )
         initial = (
             await execute(
                 connection,
