@@ -57,7 +57,7 @@ BUTTON_DESIGN = {
     "incident": ("incident", "primary"),
     "stats": ("stats", "primary"),
     "campaigns": ("channel", "primary"),
-    "journal": ("journal", "primary"),
+    "journal": ("archive", "primary"),
     "settings": ("settings", None),
     "mode": ("settings", "primary"),
     "disconnect": ("no", "danger"),
