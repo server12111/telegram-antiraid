@@ -1,0 +1,13 @@
+services:
+  antiraid:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - antiraid_data:/app/data
+    restart: unless-stopped
+    init: true
+
+volumes:
+  antiraid_data:
