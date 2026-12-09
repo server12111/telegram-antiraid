@@ -8,7 +8,7 @@ COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/usr/local uv sync --locked --no-dev --no-install-project
 COPY app ./app
 RUN UV_PROJECT_ENVIRONMENT=/usr/local uv sync --locked --no-dev --no-editable \
-    && /usr/local/bin/python -I -B -m app --help > /dev/null
+    && /usr/local/bin/python -I -B -m app.container_start /usr/local/bin/python -I -B -m app --help > /dev/null
 WORKDIR /
-USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/python", "-I", "-u", "-B", "-m", "app.container_start"]
 CMD ["/usr/local/bin/python", "-I", "-u", "-B", "-m", "app"]

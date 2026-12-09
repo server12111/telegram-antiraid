@@ -1,4 +1,6 @@
 import json
+import os
+from errno import EROFS
 from pathlib import Path
 from typing import Annotated
 
@@ -86,6 +88,15 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Для хранения в /app/data запустите AntiRaid в Linux-контейнере."
             )
-        self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.reports_dir.mkdir(mode=0o700, exist_ok=True)
-        self.sessions_dir.mkdir(mode=0o700, exist_ok=True)
+        for directory in (self.data_dir, self.reports_dir, self.sessions_dir):
+            try:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not os.access(directory, os.W_OK | os.X_OK):
+                    raise PermissionError
+            except OSError as issue:
+                if isinstance(issue, PermissionError) or issue.errno == EROFS:
+                    raise ValueError(
+                        f"Нет доступа на запись в {directory}. Подключите /app/data в режиме чтения и записи "
+                        "и дайте пользователю контейнера доступ к тому (стандартный UID:GID 10001:10001)."
+                    ) from None
+                raise
