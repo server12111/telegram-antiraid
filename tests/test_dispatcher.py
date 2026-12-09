@@ -177,7 +177,7 @@ async def test_private_callback_requires_preview_and_explicit_confirmation(
             for call in mock_request.await_args_list
             if isinstance(call.args[1], EditMessageText)
         )
-        assert "Участник: 7" in preview.text
+        assert "Участник · 7" in preview.text
         payload = preview.reply_markup.inline_keyboard[0][0].callback_data
         for update_id in (52, 53):
             await dispatcher.feed_update(

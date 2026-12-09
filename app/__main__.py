@@ -20,6 +20,7 @@ from app.moderation import Moderation
 from app.mtproto import MTProto
 from app.runtime import TelegramRateLimit, background, cleanup, poll
 from app.scans import ScanWorker
+from app.telegram_ui import PremiumEmojiFallback
 
 logger = logging.getLogger("antiraid")
 
@@ -61,6 +62,7 @@ async def run(settings: Settings, *, check_storage: bool) -> None:
         token = settings.bot_token.get_secret_value()
         async with Bot(token) as bot:
             bot.session.middleware(TelegramRateLimit())
+            bot.session.middleware(PremiumEmojiFallback())
             mtproto = (
                 MTProto(settings, token, bot.id)
                 if settings.api_id and settings.api_hash

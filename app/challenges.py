@@ -2,10 +2,10 @@ from secrets import token_urlsafe
 from time import time
 
 from aiogram.exceptions import ClientDecodeError, TelegramAPIError
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.chats import Denied, require_admin
 from app.database import Database, execute
+from app.telegram_ui import keyboard, screen
 
 
 async def challenge_request(db: Database, bot, event, update_id: int) -> None:
@@ -54,16 +54,12 @@ async def challenge_request(db: Database, bot, event, update_id: int) -> None:
     try:
         await bot.send_message(
             event.user_chat_id,
-            f"Подтвердите заявку на вступление в «{event.chat.title}».",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="Подтвердить заявку", callback_data=f"verify:{token}"
-                        ),
-                    ]
-                ]
-            ),
+            **screen(
+                "profile",
+                "Заявка на вступление",
+                f"Подтвердите заявку в «{event.chat.title}». После этого её рассмотрит администратор.",
+            ).as_kwargs(),
+            reply_markup=keyboard([("Подтвердить заявку", f"verify:{token}")]),
         )
     except (TelegramAPIError, ClientDecodeError, OSError, TimeoutError):
         status = "unavailable"

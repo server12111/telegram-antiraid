@@ -11,6 +11,10 @@ AntiRaid наблюдает за вступлениями и выходами, �
 
 `docker compose logs -f antiraid` показывает состояние сервиса. `docker compose exec antiraid python -m app --check-storage` выводит путь к базе и применённую миграцию. Если у бота настроен webhook, снимите его для запуска через long polling. [Telegram Bot API](https://core.telegram.org/bots/api#getting-updates)
 
+## Интерфейс Telegram
+
+В Telegram бот представлен как **РейдДозор**. Меню, карточки, отчёты и уведомления используют 22 эмодзи из `Animated Emoji.html`. Кнопки навигации выделены синим, подтверждения — зелёным, а блокировка, исключение и удаление — красным. При отказе Telegram принять премиум-эмодзи бот повторяет отправку с обычными эмодзи, сохраняя оформление и действия кнопок. Доступность премиум-эмодзи зависит от настроек и прав бота в Telegram. [Сообщения и оформление](https://core.telegram.org/bots/api#html-style) · [Цвета и значки кнопок](https://core.telegram.org/bots/api#inlinekeyboardbutton)
+
 ## Постоянное хранилище
 
 Путь закреплён в коде и в контейнере как `DATA_DIR=/app/data`. Все данные приложения хранятся в этом каталоге. Compose монтирует туда именованный том `antiraid_data`.

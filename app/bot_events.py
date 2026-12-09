@@ -24,6 +24,7 @@ from app.config import Settings
 from app.database import Database
 from app.detection import blocked_host
 from app.live import LiveProtection, MemberEvent
+from app.telegram_ui import screen
 
 
 def event_router() -> Router:
@@ -54,7 +55,11 @@ def event_router() -> Router:
             )
             await bot.send_message(
                 event.from_user.id,
-                "Чат подключён. Откройте /start для настройки и DeepScan.",
+                **screen(
+                    "yes",
+                    "Чат подключён",
+                    "Откройте /start, чтобы перейти к настройкам защиты и DeepScan.",
+                ).as_kwargs(),
             )
         except (Denied, TelegramForbiddenError, TelegramBadRequest):
             return

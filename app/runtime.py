@@ -25,11 +25,11 @@ from aiogram.methods import (
     UnbanChatMember,
 )
 
-from app.bot_ui import keyboard
 from app.chats import Denied, require_admin
 from app.config import Settings
 from app.database import Database, execute, rows
 from app.detection import DAY
+from app.telegram_ui import keyboard, screen
 
 logger = logging.getLogger(__name__)
 
@@ -130,9 +130,14 @@ async def notify(db: Database, bot: Bot) -> bool:
     try:
         await require_admin(bot, entry["chat_id"], entry["user_id"])
         destination = "incident" if entry["ref_kind"] == "incident" else "scanjob"
+        view = screen(
+            "incident" if destination == "incident" else "scan",
+            entry["title"],
+            entry["message"],
+        )
         await bot.send_message(
             entry["user_id"],
-            f"{entry['title']}\n{entry['message']}",
+            **view.as_kwargs(),
             reply_markup=keyboard(
                 [("Подробнее", f"{destination}:{entry['chat_id']}:{entry['ref_id']}")],
             ),
