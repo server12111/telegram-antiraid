@@ -140,11 +140,19 @@ def main() -> None:
     except KeyboardInterrupt:
         return
     except ValidationError as issue:
+        locations = [entry["loc"] for entry in issue.errors(include_input=False)]
         fields = ", ".join(
-            ".".join(str(part) for part in entry["loc"])
-            for entry in issue.errors(include_input=False)
+            dict.fromkeys(str(location[0]) for location in locations if location)
         )
-        raise SystemExit(f"Некорректные параметры: {fields}") from None
+        message = f"Некорректные параметры: {fields}"
+        if any(
+            location and location[0] == "service_admin_ids" for location in locations
+        ):
+            message += (
+                "\nЗадайте SERVICE_ADMIN_IDS как положительный Telegram ID, например 123456789, "
+                "несколько ID через запятую или [] для пустого списка."
+            )
+        raise SystemExit(message) from None
     except (ValueError, TokenValidationError) as issue:
         raise SystemExit(
             str(issue) if type(issue) is ValueError else "Некорректный BOT_TOKEN"

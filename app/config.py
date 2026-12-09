@@ -1,9 +1,12 @@
+import json
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DATA_DIR = "/app/data"
+TelegramUserId = Annotated[int, Field(strict=True, gt=0, lt=2**52)]
 
 
 class Settings(BaseSettings):
@@ -14,11 +17,33 @@ class Settings(BaseSettings):
     bot_token: SecretStr | None = None
     api_id: int | None = Field(default=None, gt=0)
     api_hash: SecretStr | None = None
-    service_admin_ids: set[int] = set()
+    service_admin_ids: Annotated[set[TelegramUserId], NoDecode] = Field(
+        default_factory=set
+    )
     join_windows: tuple[int, ...] = (10, 30, 60, 300, 900, 3600, 86400)
     retention_days: int = Field(default=90, ge=35, le=365)
     blocked_domains: set[str] = set()
     photo_samples_per_page: int = Field(default=0, ge=0, le=12)
+
+    @field_validator("service_admin_ids", mode="before")
+    @classmethod
+    def parse_service_admin_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+            else:
+                value = text.replace(",", " ").split()
+        if type(value) is int:
+            return [value]
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [
+                int(item)
+                if isinstance(item, str) and item.isascii() and item.isdecimal()
+                else item
+                for item in value
+            ]
+        return value
 
     @field_validator("join_windows")
     @classmethod
