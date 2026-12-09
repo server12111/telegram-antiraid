@@ -3,7 +3,6 @@ import asyncio
 import logging
 import os
 import signal
-from importlib.metadata import PackageNotFoundError, version
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramAPIError
@@ -12,6 +11,7 @@ from filelock import FileLock
 from filelock import Timeout as LockTimeout
 from pydantic import ValidationError
 
+from app import __version__
 from app.bot_events import event_router
 from app.bot_ui import ui_router
 from app.config import Settings
@@ -121,11 +121,7 @@ async def check_running_storage(settings: Settings) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AntiRaid for Telegram")
-    try:
-        release = version("antiraid")
-    except PackageNotFoundError:
-        release = "source"
-    parser.add_argument("--version", action="version", version=f"AntiRaid {release}")
+    parser.add_argument("--version", action="version", version=f"AntiRaid {__version__}")
     parser.add_argument(
         "--check-storage",
         action="store_true",
@@ -142,7 +138,7 @@ def main() -> None:
         signal.SIGTERM, lambda _signum, _frame: signal.raise_signal(signal.SIGINT)
     )
     if not args.check_storage:
-        logger.info("AntiRaid %s starting", release)
+        logger.info("AntiRaid %s starting", __version__)
     try:
         asyncio.run(run(Settings(), check_storage=args.check_storage))
     except KeyboardInterrupt:

@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     def prepare_data_dir(self) -> None:
         if not self.data_dir.is_absolute():
             raise ValueError(
-                "Для хранения в /app/data запустите AntiRaid в Linux-контейнере."
+                "Для хранения в /app/data запустите AntiRaid на Linux."
             )
         for directory in (self.data_dir, self.reports_dir, self.sessions_dir):
             try:
@@ -95,8 +95,11 @@ class Settings(BaseSettings):
                     raise PermissionError
             except OSError as issue:
                 if isinstance(issue, PermissionError) or issue.errno == EROFS:
+                    user = "пользователю процесса AntiRaid"
+                    if hasattr(os, "geteuid"):
+                        user += f" (UID:GID {os.geteuid()}:{os.getegid()})"
                     raise ValueError(
-                        f"Нет доступа на запись в {directory}. Подключите /app/data в режиме чтения и записи "
-                        "и дайте пользователю контейнера доступ к тому (стандартный UID:GID 10001:10001)."
+                        f"Нет доступа на запись в {directory}. "
+                        f"Дайте {user} право записи в этот каталог."
                     ) from None
                 raise

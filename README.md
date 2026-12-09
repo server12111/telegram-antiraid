@@ -24,6 +24,29 @@ docker compose logs --since 2m antiraid
 
 Строка `AntiRaid … starting` показывает версию запущенного приложения. В панели хостинга выберите последний коммит ветки `main` и очистите кэш сборки перед повторным деплоем.
 
+## Запуск на Linux через Python
+
+На хостинге со стеком Python выберите ветку `main`, Python 3.12–3.14 и главный файл `main.py`. Если панель принимает команду запуска, укажите `python -u main.py` из корня проекта. Зависимости перечислены в `requirements.txt`. Передеплойте существующего бота, чтобы сохранить подключённый каталог `/app/data`.
+
+На своём сервере выполните из корня проекта под пользователем, который будет запускать бота:
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+test -f .env || cp .env.example .env
+.venv/bin/python main.py --check-storage
+```
+
+Укажите `BOT_TOKEN` в `.env` и запустите бота:
+
+```sh
+.venv/bin/python -u main.py
+```
+
+Проверка `--check-storage` выполняется без токена. Если `/app/data` ещё не существует на вашем сервере, создайте его командой `sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /app/data`. Для существующего хранилища администратор сервера должен выдать этому пользователю права записи на уже подключённый каталог и файлы AntiRaid. При переходе с Docker остановите старый процесс и подключите его существующие данные к `/app/data` перед запуском через Python.
+
+После изменения зависимостей обновите `requirements.txt` командой `uv export --locked --no-dev --no-emit-project --no-hashes --no-annotate --output-file requirements.txt`.
+
 ## Интерфейс Telegram
 
 В Telegram бот представлен как **РейдДозор**. Меню, карточки, отчёты и уведомления используют 22 эмодзи из `Animated Emoji.html`. Кнопки навигации выделены синим, подтверждения — зелёным, а блокировка, исключение и удаление — красным. При отказе Telegram принять премиум-эмодзи бот повторяет отправку с обычными эмодзи, сохраняя оформление и действия кнопок. Доступность премиум-эмодзи зависит от настроек и прав бота в Telegram. [Сообщения и оформление](https://core.telegram.org/bots/api#html-style) · [Цвета и значки кнопок](https://core.telegram.org/bots/api#inlinekeyboardbutton)
@@ -52,8 +75,6 @@ docker compose logs --since 2m antiraid
 python -m uv sync --locked
 python -m uv run --locked python -m pytest -q
 ```
-
-Для запуска напрямую на Linux предоставьте процессу право записи в `/app/data`. Команда `uv run --locked python -m app --check-storage` проверяет SQLite и путь без подключения к Telegram.
 
 ## Как работает анализ
 

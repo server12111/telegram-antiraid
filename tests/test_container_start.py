@@ -135,11 +135,14 @@ def test_volume_preparation_uses_real_permissions_and_keeps_contents(
 
 
 def test_unwritable_mount_reports_the_server_configuration_fix(settings, monkeypatch):
+    monkeypatch.setattr(config.os, "geteuid", lambda: 1234, raising=False)
+    monkeypatch.setattr(config.os, "getegid", lambda: 5678, raising=False)
     original_access = os.access
     monkeypatch.setattr(
         config.os,
         "access",
         lambda path, mode: path != settings.reports_dir and original_access(path, mode),
     )
-    with pytest.raises(ValueError, match=r"/app/data.+UID:GID 10001:10001"):
+    with pytest.raises(ValueError, match=r"UID:GID 1234:5678") as error:
         settings.prepare_data_dir()
+    assert str(settings.reports_dir) in str(error.value)
