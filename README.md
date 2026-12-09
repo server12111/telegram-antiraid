@@ -9,7 +9,9 @@ AntiRaid наблюдает за вступлениями и выходами, �
 3. Выполните из папки проекта `docker compose up -d --build`.
 4. Отправьте боту `/start` и добавьте его администратором канала или группы. Если чат не появился, выберите **Подключить чат** или используйте `/connect @username` либо `/connect ID`. Права на приглашения нужны для заявок и рекламных ссылок. Права на ограничения нужны для модерации.
 
-`docker compose logs -f antiraid` показывает состояние сервиса. `docker compose exec antiraid python -m app --check-storage` выводит путь к базе и применённую миграцию. Если у бота настроен webhook, снимите его для запуска через long polling. [Telegram Bot API](https://core.telegram.org/bots/api#getting-updates)
+`docker compose logs -f antiraid` показывает состояние сервиса. `docker compose exec antiraid antiraid --check-storage` выводит путь к базе и применённую миграцию. Если у бота настроен webhook, снимите его для запуска через long polling. [Telegram Bot API](https://core.telegram.org/bots/api#getting-updates)
+
+При деплое через панель хостинга выберите сборку из `Dockerfile` в корне репозитория. Оставьте поле команды запуска пустым, чтобы использовалась команда из образа. Если поле обязательное, укажите `/usr/local/bin/python -I -u -B -m app`. Постоянный том монтируется в `/app/data`.
 
 ## Интерфейс Telegram
 
