@@ -1,0 +1,65 @@
+name: Docker smoke test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/docker-smoke.yml
+      - .dockerignore
+      - Dockerfile
+      - pyproject.toml
+      - uv.lock
+      - app/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the deployment image
+        run: docker build --tag antiraid-smoke .
+      - name: Start with a root-owned persistent mount
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          sudo install -d -o 0 -g 0 -m 0700 "$scratch/data"
+          mount="type=bind,src=$scratch/data,dst=/app/data"
+
+          # The production entrypoint must prepare the mount and drop privileges.
+          docker run --rm --network none --mount "$mount" antiraid-smoke antiraid --check-storage
+          test "$(sudo stat -c '%u:%g %a' "$scratch/data/reports")" = '10001:10001 700'
+          test "$(sudo stat -c '%u:%g %a' "$scratch/data/sessions")" = '10001:10001 700'
+          test "$(sudo stat -c '%u:%g %a' "$scratch/data/antiraid.sqlite3")" = '10001:10001 600'
+
+          # Verify that a new container can open the same database after an ownership change.
+          sudo chown 0:0 "$scratch/data/antiraid.sqlite3"
+          docker run --rm -i --network none --mount "$mount" antiraid-smoke python -I -B - <<'PY'
+          import os
+          import sqlite3
+          from pathlib import Path
+
+          assert os.getuid() == os.getgid() == 10001
+          database = Path('/app/data/antiraid.sqlite3')
+          assert database.stat().st_uid == 10001
+          with sqlite3.connect(database) as connection:
+              assert connection.execute('SELECT version_num FROM alembic_version').fetchone()
+              assert connection.execute('PRAGMA quick_check').fetchone() == ('ok',)
+          PY
+
+          docker run --rm --network none --mount "$mount" antiraid-smoke antiraid --version
+
+          sudo install -d -o 0 -g 0 -m 0700 "$scratch/denied"
+          if docker run --rm --network none --user 10001:10001 \
+              --mount "type=bind,src=$scratch/denied,dst=/app/data" \
+              antiraid-smoke antiraid --check-storage >"$scratch/diagnostic.log" 2>&1; then
+            echo 'Expected an error for a mount the container user cannot write to.'
+            exit 1
+          fi
+          grep -F 'Нет доступа на запись в /app/data' "$scratch/diagnostic.log"
