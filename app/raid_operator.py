@@ -1,0 +1,371 @@
+import argparse
+import asyncio
+import csv
+import logging
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from getpass import getpass
+from pathlib import Path
+
+from filelock import FileLock, Timeout
+from telethon import TelegramClient, functions, types, utils
+from telethon.errors import (
+    BadRequestError,
+    FloodWaitError,
+    ForbiddenError,
+    RPCError,
+    UserNotParticipantError,
+)
+
+from app.config import DATA_DIR, Settings
+
+AUDIT_FIELDS = ("user_id", "joined_at", "source", "evidence")
+JOIN_TYPES = {
+    types.ChannelAdminLogEventActionParticipantJoin: "direct",
+    types.ChannelAdminLogEventActionParticipantJoinByInvite: "invite_link",
+    types.ChannelAdminLogEventActionParticipantJoinByRequest: "join_request",
+}
+
+
+class OperatorError(Exception):
+    pass
+
+
+def parse_timestamp(value: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value)
+        if result.tzinfo is None:
+            raise ValueError
+        return result.astimezone(UTC)
+    except ValueError as issue:
+        raise argparse.ArgumentTypeError(
+            "Укажите дату и часовой пояс в формате ISO 8601."
+        ) from issue
+
+
+def open_journal(path: Path) -> sqlite3.Connection:
+    database = sqlite3.connect(path)
+    database.row_factory = sqlite3.Row
+    database.execute("PRAGMA foreign_keys=ON")
+    database.executescript("""
+        CREATE TABLE IF NOT EXISTS audits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+            start_at INTEGER NOT NULL, end_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS candidates (
+            audit_id INTEGER NOT NULL REFERENCES audits(id), user_id INTEGER NOT NULL,
+            joined_at INTEGER NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY (audit_id,user_id)
+        );
+        CREATE TABLE IF NOT EXISTS actions (
+            channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined_at INTEGER NOT NULL,
+            audit_id INTEGER NOT NULL REFERENCES audits(id), evidence TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (channel_id,user_id,joined_at)
+        );
+    """)
+    return database
+
+
+async def channel_access(client, channel: str | int, *, remove: bool) -> types.Channel:
+    try:
+        entity = await client.get_entity(channel)
+    except ValueError:
+        if not isinstance(channel, int):
+            raise
+        entity = next(
+            (
+                dialog.entity
+                for dialog in await client.get_dialogs()
+                if dialog.id == channel
+            ),
+            None,
+        )
+    if not isinstance(entity, types.Channel) or not entity.broadcast:
+        raise OperatorError(
+            "Выберите канал Telegram, в котором аккаунт является администратором."
+        )
+    if isinstance(channel, int) and utils.get_peer_id(entity) != channel:
+        raise OperatorError("Telegram вернул другой канал.")
+    if not (
+        entity.creator
+        or entity.admin_rights
+        and (not remove or entity.admin_rights.ban_users)
+    ):
+        raise OperatorError(
+            "Проверьте права администратора и право блокировать подписчиков."
+        )
+    return entity
+
+
+async def collect_joins(client, channel, start: datetime, end: datetime) -> dict:
+    members = {}
+    async for event in client.iter_admin_log(channel, join=True, invite=True):
+        if event.date < start:
+            break
+        if event.date >= end:
+            continue
+        source = JOIN_TYPES.get(type(event.action))
+        if source and event.user_id > 0:
+            members.setdefault(event.user_id, (int(event.date.timestamp()), source))
+    return members
+
+
+def save_audit(database, account, channel, start, end, members) -> int:
+    with database:
+        audit = database.execute(
+            "INSERT INTO audits(account_id,channel_id,start_at,end_at) VALUES(?,?,?,?)",
+            (account, channel, int(start.timestamp()), int(end.timestamp())),
+        ).lastrowid
+        database.executemany(
+            "INSERT INTO candidates VALUES(?,?,?,?)",
+            (
+                (audit, user, joined, source)
+                for user, (joined, source) in members.items()
+            ),
+        )
+    return audit
+
+
+def export_candidates(database, audit: int, path: Path) -> None:
+    with path.open("x", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(AUDIT_FIELDS)
+        for row in database.execute(
+            "SELECT user_id,joined_at,source FROM candidates WHERE audit_id=? ORDER BY joined_at,user_id",
+            (audit,),
+        ):
+            joined = datetime.fromtimestamp(row["joined_at"], UTC).isoformat()
+            writer.writerow((row["user_id"], joined, row["source"], ""))
+
+
+def read_approved(database, audit: int, path: Path) -> dict[int, str]:
+    known = {
+        row[0]
+        for row in database.execute(
+            "SELECT user_id FROM candidates WHERE audit_id=?", (audit,)
+        )
+    }
+    selected = {}
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames != list(AUDIT_FIELDS):
+            raise OperatorError("Сохраните заголовки CSV из отчёта.")
+        for row in reader:
+            evidence = (row.get("evidence") or "").strip()
+            if not evidence:
+                continue
+            try:
+                user = int(row["user_id"])
+            except (TypeError, ValueError) as issue:
+                raise OperatorError(
+                    f"Некорректный ID в строке {reader.line_num}."
+                ) from issue
+            if user not in known or user in selected or len(evidence) > 500:
+                raise OperatorError(
+                    f"Проверьте ID, дубликат или основание в строке {reader.line_num}."
+                )
+            selected[user] = evidence
+    if not selected:
+        raise OperatorError("В списке нет участников с подтверждённым основанием.")
+    return selected
+
+
+async def remove_approved(client, database, channel, audit, selected) -> int:
+    removed = 0
+    for user, evidence in selected.items():
+        joined = database.execute(
+            "SELECT joined_at FROM candidates WHERE audit_id=? AND user_id=?",
+            (audit["id"], user),
+        ).fetchone()[0]
+        key = (audit["channel_id"], user, joined)
+        previous = database.execute(
+            "SELECT status FROM actions WHERE channel_id=? AND user_id=? AND joined_at=?",
+            key,
+        ).fetchone()
+        if previous:
+            print(f"{user} · уже в журнале ({previous[0]}).", flush=True)
+            continue
+        try:
+            peer = await client.get_input_entity(types.PeerUser(user))
+            result = await client(
+                functions.channels.GetParticipantRequest(channel, peer)
+            )
+        except (ValueError, UserNotParticipantError):
+            print(f"{user} · членство не подтверждено.", flush=True)
+            continue
+        participant = result.participant
+        if (
+            not isinstance(participant, types.ChannelParticipant)
+            or participant.user_id != user
+            or int(participant.date.timestamp()) != joined
+        ):
+            print(f"{user} · состояние участника изменилось.", flush=True)
+            continue
+        with database:
+            database.execute(
+                "INSERT INTO actions VALUES(?,?,?,?,?,'pending')",
+                (*key, audit["id"], evidence),
+            )
+        try:
+            await client(
+                functions.channels.EditBannedRequest(
+                    channel,
+                    peer,
+                    types.ChatBannedRights(
+                        until_date=datetime.now(UTC) + timedelta(minutes=5),
+                        view_messages=True,
+                    ),
+                )
+            )
+        except FloodWaitError:
+            with database:
+                database.execute(
+                    "DELETE FROM actions WHERE channel_id=? AND user_id=? AND joined_at=?",
+                    key,
+                )
+            raise
+        except (BadRequestError, ForbiddenError):
+            with database:
+                database.execute(
+                    "UPDATE actions SET status='rejected' WHERE channel_id=? AND user_id=? AND joined_at=?",
+                    key,
+                )
+            raise
+        with database:
+            database.execute(
+                "UPDATE actions SET status='done' WHERE channel_id=? AND user_id=? AND joined_at=?",
+                key,
+            )
+        removed += 1
+        print(f"{user} · исключён.", flush=True)
+    return removed
+
+
+async def run(args, client, database, directory) -> None:
+    await client.connect()
+    try:
+        if args.command == "login" and not await client.is_user_authorized():
+            await client.start(
+                phone=lambda: input("Номер Telegram: "),
+                code_callback=lambda: getpass("Код Telegram: "),
+            )
+        me = await client.get_me()
+        if not me or me.bot:
+            raise OperatorError(
+                "Войдите под отдельным аккаунтом администратора командой login."
+            )
+        if args.command == "login":
+            print(f"Аккаунт администратора подключён · {me.id}")
+        elif args.command == "audit":
+            now = datetime.now(UTC)
+            if not now - timedelta(hours=48) <= args.start < args.end <= now:
+                raise OperatorError(
+                    "Выберите завершившийся интервал внутри последних 48 часов."
+                )
+            reference = (
+                int(args.channel)
+                if args.channel.lstrip("-").isdigit()
+                else args.channel
+            )
+            channel = await channel_access(client, reference, remove=False)
+            members = await collect_joins(client, channel, args.start, args.end)
+            audit = save_audit(
+                database,
+                me.id,
+                utils.get_peer_id(channel),
+                args.start,
+                args.end,
+                members,
+            )
+            path = directory / f"audit-{audit}.csv"
+            export_candidates(database, audit, path)
+            print(f"Аудит №{audit} · {len(members)} вступивших. CSV · {path}")
+        else:
+            audit = database.execute(
+                "SELECT * FROM audits WHERE id=?", (args.audit,)
+            ).fetchone()
+            if not audit or audit["account_id"] != me.id:
+                raise OperatorError(
+                    "Нужен аудит, созданный этим аккаунтом администратора."
+                )
+            channel = await channel_access(client, audit["channel_id"], remove=True)
+            selected = read_approved(
+                database, args.audit, directory / f"approved-{args.audit}.csv"
+            )
+            title = "".join(
+                character for character in channel.title if character.isprintable()
+            )
+            print(
+                f"Канал · {title} ({audit['channel_id']}). Подтверждено участников · {len(selected)}."
+            )
+            if (
+                input(
+                    f"Для применения введите «{audit['channel_id']}/{len(selected)}»: "
+                ).strip()
+                != f"{audit['channel_id']}/{len(selected)}"
+            ):
+                raise OperatorError("Подтверждение не совпало. Исключения не начались.")
+            print(
+                f"Исключено участников · {await remove_approved(client, database, channel, audit, selected)}"
+            )
+    finally:
+        await client.disconnect()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Аудит вступлений и точечное исключение из канала"
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("login", help="Войти в аккаунт администратора")
+    audit = commands.add_parser("audit", help="Выгрузить вступления из журнала канала")
+    audit.add_argument("--channel", required=True)
+    audit.add_argument("--from", dest="start", required=True, type=parse_timestamp)
+    audit.add_argument("--to", dest="end", required=True, type=parse_timestamp)
+    apply = commands.add_parser("apply", help="Обработать подтверждённый CSV")
+    apply.add_argument("audit", type=int)
+    args = parser.parse_args()
+    if args.command in {"login", "apply"} and not sys.stdin.isatty():
+        parser.error("Для входа и подтверждения нужна интерактивная сессия SSH.")
+    os.umask(0o077)
+    logging.disable(logging.CRITICAL)
+    directory = Path(DATA_DIR) / "operator"
+    if not directory.is_absolute():
+        parser.error("Оператор запускается на Linux.")
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        settings = Settings(_env_file=directory / "operator.env")
+        if not settings.api_id or not settings.api_hash:
+            raise OperatorError("В operator.env нужны API_ID и API_HASH.")
+        with (
+            FileLock(str(directory / "operator.lock"), timeout=0),
+            closing(open_journal(directory / "operator.sqlite3")) as database,
+        ):
+            client = TelegramClient(
+                str(directory / "administrator"),
+                settings.api_id,
+                settings.api_hash.get_secret_value(),
+                receive_updates=False,
+                flood_sleep_threshold=0,
+                request_retries=0,
+            )
+            asyncio.run(run(args, client, database, directory))
+    except FloodWaitError as issue:
+        raise SystemExit(
+            f"Лимит Telegram. Возобновите не раньше чем через {issue.seconds} с."
+        ) from None
+    except OperatorError as issue:
+        raise SystemExit(str(issue)) from None
+    except (OSError, ValueError, Timeout, RPCError, sqlite3.Error) as issue:
+        raise SystemExit(
+            f"Операция остановлена ({type(issue).__name__}). Сверьте результат с журналом."
+        ) from None
+
+
+if __name__ == "__main__":
+    main()
