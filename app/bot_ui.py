@@ -10,13 +10,21 @@ from aiogram.types import (
     CallbackQuery,
     FSInputFile,
     InlineKeyboardMarkup,
+    KeyboardButton,
     KeyboardButtonRequestChat,
+    KeyboardButtonRequestUsers,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
 from aiogram.utils.formatting import Bold, Code, Text, as_list
 
+from app.admin_appointment import (
+    appoint_admin,
+    cancel_appointment,
+    prepare_appointment,
+    start_appointment,
+)
 from app.campaigns import campaigns, create_campaign, revoke_campaign
 from app.challenges import approve_request
 from app.chats import (
@@ -32,7 +40,14 @@ from app.config import Settings
 from app.database import Database, execute
 from app.moderation import Moderation
 from app.scans import report, save_report, set_scan_state, start_scan
-from app.telegram_ui import chat_picker_button, field, inline_button, keyboard, screen
+from app.telegram_ui import (
+    PALETTE,
+    chat_picker_button,
+    field,
+    inline_button,
+    keyboard,
+    screen,
+)
 
 MODES = {
     "monitoring": "Мониторинг",
@@ -284,6 +299,9 @@ async def chat_card(query: CallbackQuery, db: Database, bot: Bot, chat: dict) ->
             [("DeepScan", f"scan:{chat_id}"), ("Проверка", f"review:{chat_id}:0")],
             [("Инциденты", f"incidents:{chat_id}"), ("Статистика", f"stats:{chat_id}")],
             [("Кампании", f"campaigns:{chat_id}"), ("Журнал", f"journal:{chat_id}")],
+            [("Добавить администратора", f"adminadd:{chat_id}")]
+            if chat["kind"] == "channel"
+            else [],
             [("Настройки", f"settings:{chat_id}"), ("Меню", "home")],
         ),
     )
@@ -311,6 +329,58 @@ def ui_router() -> Router:
     @router.message(F.chat_shared)
     async def chat_shared(message: Message, db: Database, bot: Bot):
         await connect_input(message, db, bot, str(message.chat_shared.chat_id))
+
+    @router.message(F.users_shared)
+    async def admin_selected(message: Message, db: Database, bot: Bot):
+        if message.chat.id != message.from_user.id:
+            return
+        try:
+            selection = message.users_shared
+            if len(selection.users) != 1:
+                raise Denied("Выберите одного подписчика.")
+            intent = await prepare_appointment(
+                db,
+                bot,
+                message.from_user.id,
+                selection.request_id,
+                selection.users[0].user_id,
+            )
+        except Denied as issue:
+            await message.answer(str(issue), reply_markup=ReplyKeyboardRemove())
+            return
+        if intent.get("already_ready"):
+            await message.answer(
+                "Этот администратор уже может исключать подписчиков.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+        await message.answer("Подписчик выбран.", reply_markup=ReplyKeyboardRemove())
+        chat_id = intent["chat_id"]
+        token = intent["token"]
+        preview = screen(
+            "profile",
+            "Назначить администратора?",
+            as_list(
+                field("Канал", intent["title"]),
+                field(
+                    "Аккаунт",
+                    f"{intent['name']} ({intent['target']})"
+                    if intent["name"]
+                    else intent["target"],
+                ),
+                field("Право", "Исключать и блокировать подписчиков"),
+                "Подтверждение действует 3 минуты с момента открытия выбора.",
+            ),
+        )
+        await message.answer(
+            **preview.as_kwargs(),
+            reply_markup=keyboard(
+                [
+                    ("Назначить", f"adminok:{chat_id}:{token}"),
+                    ("Отмена", f"admincancel:{chat_id}:{token}"),
+                ]
+            ),
+        )
 
     @router.message(Command("whitelist", "campaign", "revoke", "unban"))
     async def commands(
@@ -556,6 +626,36 @@ async def navigate(
     back = [("К чату", f"chat:{chat_id}")]
     if action == "chat":
         await chat_card(query, db, bot, chat)
+    elif action == "adminadd" and not tail:
+        request_id = await start_appointment(db, bot, chat_id, actor)
+        await query.message.answer(
+            "Выберите аккаунт, который уже подписан на этот канал.",
+            reply_markup=ReplyKeyboardMarkup(
+                resize_keyboard=True,
+                one_time_keyboard=True,
+                keyboard=[
+                    [
+                        KeyboardButton(
+                            text="Выбрать подписчика",
+                            icon_custom_emoji_id=PALETTE["profile"][1],
+                            style="primary",
+                            request_users=KeyboardButtonRequestUsers(
+                                request_id=request_id, user_is_bot=False, max_quantity=1
+                            ),
+                        )
+                    ]
+                ],
+            ),
+        )
+    elif action in {"adminok", "admincancel"} and len(tail) == 1:
+        if action == "adminok":
+            outcome = await appoint_admin(db, bot, chat_id, actor, tail[0])
+        else:
+            await cancel_appointment(db, chat_id, actor, tail[0])
+            outcome = "Назначение отменено."
+        await display(
+            query, screen("profile", "Администраторы", outcome), keyboard(back)
+        )
     elif action == "approve" and len(tail) == 1:
         result = await approve_request(
             db, bot, chat_id, integer(tail[0], positive=True), actor

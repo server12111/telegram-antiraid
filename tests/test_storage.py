@@ -195,7 +195,7 @@ async def test_upgrade_preserves_existing_review_and_deepscan_progress(settings)
         """)
         await db.initialize()
         assert await db.one("SELECT version_num FROM alembic_version") == {
-            "version_num": "0008"
+            "version_num": "0009"
         }
         assert await db.one("SELECT page_offset,revision FROM scan_progress") == {
             "page_offset": 200,

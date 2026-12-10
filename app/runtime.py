@@ -22,6 +22,7 @@ from aiogram.methods import (
     BanChatMember,
     CreateChatInviteLink,
     LeaveChat,
+    PromoteChatMember,
     UnbanChatMember,
 )
 
@@ -47,6 +48,7 @@ class TelegramRateLimit(BaseRequestMiddleware):
                     BanChatMember,
                     CreateChatInviteLink,
                     LeaveChat,
+                    PromoteChatMember,
                     UnbanChatMember,
                 ),
             ):
@@ -196,6 +198,11 @@ async def cleanup(db: Database, settings: Settings) -> None:
         await execute(
             connection,
             "DELETE FROM chat_disconnect_confirmations WHERE expires_at<=:now",
+            now=int(time()),
+        )
+        await execute(
+            connection,
+            "DELETE FROM admin_appointments WHERE expires_at<=:now",
             now=int(time()),
         )
         await execute(

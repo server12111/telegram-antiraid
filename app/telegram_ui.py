@@ -68,6 +68,9 @@ BUTTON_DESIGN = {
     "prepareremove": ("no", "danger"),
     "dismiss": ("yes", "success"),
     "approve": ("yes", "success"),
+    "adminadd": ("add", "primary"),
+    "adminok": ("yes", "success"),
+    "admincancel": ("close", None),
     "verify": ("yes", "success"),
 }
 

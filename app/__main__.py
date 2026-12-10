@@ -57,6 +57,7 @@ async def run(settings: Settings, *, check_storage: bool) -> None:
             await connection.exec_driver_sql(
                 "DELETE FROM chat_disconnect_confirmations"
             )
+            await connection.exec_driver_sql("DELETE FROM admin_appointments")
             await connection.exec_driver_sql(
                 "UPDATE campaign_requests SET status='unknown' WHERE status='pending'"
             )
