@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import sqlite3
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -13,7 +14,13 @@ from tempfile import TemporaryDirectory
 import qrcode
 from filelock import FileLock, Timeout
 from telethon import TelegramClient
-from telethon.errors import RPCError, SessionPasswordNeededError
+from telethon.errors import (
+    AuthKeyError,
+    FloodWaitError,
+    RPCError,
+    SessionPasswordNeededError,
+    UnauthorizedError,
+)
 from telethon.sessions import MemorySession, SQLiteSession
 
 from app.config import DATA_DIR, Settings
@@ -59,6 +66,8 @@ class OwnerOperator:
         self.settings = settings
         self.lock = asyncio.Lock()
         self.attempt: asyncio.Task | None = None
+        self.audit_task: asyncio.Task | None = None
+        self.audit_window: tuple[datetime, datetime] | None = None
         self.state = "ready" if self.session_available() else "none"
 
     def session_available(self) -> bool:
@@ -124,6 +133,8 @@ class OwnerOperator:
     async def start(self) -> dict:
         if self.session_available():
             self.state = "ready"
+        elif self.state == "ready":
+            self.state = "none"
         if self.state == "ready" or (self.attempt and not self.attempt.done()):
             return {"state": self.state}
         client = self.client(MemorySession())
@@ -156,13 +167,13 @@ class OwnerOperator:
                     or account.bot
                     or account.id != self.settings.operator_account_id
                 ):
-                    self.state = "failed"
-                    (self.directory / OWNER_READY).unlink(missing_ok=True)
-                    return {"state": "failed"}
+                    return self.invalidate_session()
                 channel = await channel_access(
                     client, self.settings.operator_channel_id, remove=False
                 )
                 members = await collect_joins(client, channel, start, end)
+            except (AuthKeyError, UnauthorizedError):
+                return self.invalidate_session()
             finally:
                 await client.disconnect()
             with closing(open_journal(self.directory / "operator.sqlite3")) as database:
@@ -184,6 +195,55 @@ class OwnerOperator:
                 "file": encoded,
             }
 
+    def invalidate_session(self) -> dict:
+        self.state = "reauthorize"
+        (self.directory / OWNER_READY).unlink(missing_ok=True)
+        return {"state": self.state}
+
+    async def run_audit(self, start: datetime, end: datetime) -> dict:
+        try:
+            async with asyncio.timeout(180):
+                return await self.audit(start, end)
+        except FloodWaitError as issue:
+            return {"state": "flood", "seconds": issue.seconds}
+        except Timeout:
+            return {"state": "busy"}
+        except (OperatorError, RPCError, OSError, SQLiteError, ValueError):
+            return {"state": "failed"}
+
+    def audit_status(self) -> dict:
+        if self.audit_task is None:
+            journal = self.directory / "operator.sqlite3"
+            if journal.is_file():
+                with closing(
+                    sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)
+                ) as database:
+                    audits = database.execute(
+                        """
+                        SELECT a.id,(SELECT count(*) FROM candidates c WHERE c.audit_id=a.id)
+                        FROM audits a WHERE a.account_id=? AND a.channel_id=? ORDER BY a.id DESC
+                        """,
+                        (
+                            self.settings.operator_account_id,
+                            self.settings.operator_channel_id,
+                        ),
+                    )
+                    for audit, count in audits:
+                        report = self.directory / f"audit-{audit}.csv"
+                        if report.is_file():
+                            return {
+                                "state": "audit",
+                                "id": audit,
+                                "count": count,
+                                "file": base64.b64encode(report.read_bytes()).decode(
+                                    "ascii"
+                                ),
+                            }
+            return {"state": "no_audit"}
+        if not self.audit_task.done():
+            return {"state": "audit_running"}
+        return self.audit_task.result()
+
     async def request(self, request: dict) -> dict:
         if (
             not isinstance(request, dict)
@@ -194,6 +254,8 @@ class OwnerOperator:
         action = request.get("action")
         if action == "status":
             return {"state": "ready" if self.session_available() else self.state}
+        if action == "audit_status":
+            return self.audit_status()
         if self.lock.locked():
             return {"state": "busy"}
         async with self.lock:
@@ -204,13 +266,27 @@ class OwnerOperator:
                 end = datetime.fromisoformat(request["end"])
                 if start.tzinfo is None or end.tzinfo is None:
                     return {"state": "outside_window"}
-                return await self.audit(start, end)
+                now = datetime.now(UTC)
+                if not now - timedelta(hours=48) <= start < end <= now:
+                    return {"state": "outside_window"}
+                if not self.session_available():
+                    return {"state": self.state}
+                if self.audit_task and not self.audit_task.done():
+                    return {"state": "audit_running"}
+                if (
+                    self.audit_window == (start, end)
+                    and self.audit_status()["state"] == "audit"
+                ):
+                    return self.audit_status()
+                self.audit_window = (start, end)
+                self.audit_task = asyncio.create_task(self.run_audit(start, end))
+                return {"state": "audit_running"}
         return {"state": "denied"}
 
 
 async def send_request(action: str, channel: int, owner: int, **data) -> dict:
     try:
-        async with asyncio.timeout(55 if action == "audit" else 12):
+        async with asyncio.timeout(12):
             reader, writer = await asyncio.open_unix_connection(
                 SOCKET, limit=MAX_RESPONSE
             )
@@ -229,7 +305,7 @@ async def send_request(action: str, channel: int, owner: int, **data) -> dict:
 async def serve(operator: OwnerOperator) -> None:
     async def handle(reader, writer):
         try:
-            async with asyncio.timeout(50):
+            async with asyncio.timeout(10):
                 result = await operator.request(json.loads(await reader.readline()))
             message = json.dumps(result).encode() + b"\n"
             if len(message) > MAX_RESPONSE:

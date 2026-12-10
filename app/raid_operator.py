@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from filelock import FileLock, Timeout
 from telethon import TelegramClient, functions, types, utils
@@ -21,6 +22,7 @@ from telethon.errors import (
 )
 
 from app.config import DATA_DIR, Settings
+from app.removal_guard import guard_status
 
 AUDIT_FIELDS = ("user_id", "joined_at", "source", "evidence")
 OWNER_SESSION = "owner.session"
@@ -111,9 +113,14 @@ async def collect_joins(client, channel, start: datetime, end: datetime) -> dict
             break
         if event.date >= end:
             continue
-        source = JOIN_TYPES.get(type(event.action))
-        if source and event.user_id > 0:
-            members.setdefault(event.user_id, (int(event.date.timestamp()), source))
+        if isinstance(event.action, types.ChannelAdminLogEventActionParticipantInvite):
+            user = getattr(event.action.participant, "user_id", None)
+            source = "added_by_admin"
+        else:
+            user = event.user_id
+            source = JOIN_TYPES.get(type(event.action))
+        if source and user and user > 0:
+            members.setdefault(user, (int(event.date.timestamp()), source))
     return members
 
 
@@ -134,15 +141,18 @@ def save_audit(database, account, channel, start, end, members) -> int:
 
 
 def export_candidates(database, audit: int, path: Path) -> None:
-    with path.open("x", encoding="utf-8", newline="") as output:
-        writer = csv.writer(output)
-        writer.writerow(AUDIT_FIELDS)
-        for row in database.execute(
-            "SELECT user_id,joined_at,source FROM candidates WHERE audit_id=? ORDER BY joined_at,user_id",
-            (audit,),
-        ):
-            joined = datetime.fromtimestamp(row["joined_at"], UTC).isoformat()
-            writer.writerow((row["user_id"], joined, row["source"], ""))
+    with TemporaryDirectory(dir=path.parent) as stage:
+        staged = Path(stage) / path.name
+        with staged.open("x", encoding="utf-8", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(AUDIT_FIELDS)
+            for row in database.execute(
+                "SELECT user_id,joined_at,source FROM candidates WHERE audit_id=? ORDER BY joined_at,user_id",
+                (audit,),
+            ):
+                joined = datetime.fromtimestamp(row["joined_at"], UTC).isoformat()
+                writer.writerow((row["user_id"], joined, row["source"], ""))
+        os.link(staged, path)
 
 
 def read_approved(database, audit: int, path: Path) -> dict[int, str]:
@@ -177,7 +187,9 @@ def read_approved(database, audit: int, path: Path) -> dict[int, str]:
     return selected
 
 
-async def remove_approved(client, database, channel, audit, selected) -> int:
+async def remove_approved(
+    client, database, channel, audit, selected, *, check_guard: bool = False
+) -> int:
     removed = 0
     for user, evidence in selected.items():
         joined = database.execute(
@@ -208,22 +220,32 @@ async def remove_approved(client, database, channel, audit, selected) -> int:
         ):
             print(f"{user} · состояние участника изменилось.", flush=True)
             continue
+        if check_guard:
+            status = await guard_status(audit["channel_id"], user)
+            if status == "protected":
+                print(f"{user} · в белом списке.", flush=True)
+                continue
+            if status != "allowed":
+                raise OperatorError(
+                    "Белый список и режим канала не подтверждены. Исключение остановлено."
+                )
         with database:
             database.execute(
                 "INSERT INTO actions VALUES(?,?,?,?,?,'pending')",
                 (*key, audit["id"], evidence),
             )
         try:
-            await client(
-                functions.channels.EditBannedRequest(
-                    channel,
-                    peer,
-                    types.ChatBannedRights(
-                        until_date=datetime.now(UTC) + timedelta(minutes=5),
-                        view_messages=True,
-                    ),
+            async with asyncio.timeout(15):
+                await client(
+                    functions.channels.EditBannedRequest(
+                        channel,
+                        peer,
+                        types.ChatBannedRights(
+                            until_date=datetime.now(UTC) + timedelta(minutes=5),
+                            view_messages=True,
+                        ),
+                    )
                 )
-            )
         except FloodWaitError:
             with database:
                 database.execute(
@@ -285,6 +307,11 @@ async def run(args, client, database, directory, settings) -> None:
                 else args.channel
             )
             channel = await channel_access(client, reference, remove=False)
+            if (
+                settings.operator_channel_id is not None
+                and utils.get_peer_id(channel) != settings.operator_channel_id
+            ):
+                raise OperatorError("Этот оператор привязан к другому каналу.")
             members = await collect_joins(client, channel, args.start, args.end)
             audit = save_audit(
                 database,
@@ -305,6 +332,11 @@ async def run(args, client, database, directory, settings) -> None:
                 raise OperatorError(
                     "Нужен аудит, созданный этим аккаунтом администратора."
                 )
+            if (
+                settings.operator_channel_id is not None
+                and audit["channel_id"] != settings.operator_channel_id
+            ):
+                raise OperatorError("Этот аудит относится к другому каналу.")
             channel = await channel_access(client, audit["channel_id"], remove=True)
             selected = read_approved(
                 database, args.audit, directory / f"approved-{args.audit}.csv"
@@ -323,7 +355,7 @@ async def run(args, client, database, directory, settings) -> None:
             ):
                 raise OperatorError("Подтверждение не совпало. Исключения не начались.")
             print(
-                f"Исключено участников · {await remove_approved(client, database, channel, audit, selected)}"
+                f"Исключено участников · {await remove_approved(client, database, channel, audit, selected, check_guard=settings.operator_channel_id is not None)}"
             )
     finally:
         await client.disconnect()
@@ -370,6 +402,7 @@ def main() -> None:
                 receive_updates=False,
                 flood_sleep_threshold=0,
                 request_retries=0,
+                auto_reconnect=False,
             )
             asyncio.run(run(args, client, database, directory, settings))
     except FloodWaitError as issue:

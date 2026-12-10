@@ -19,6 +19,7 @@ from app.database import Database
 from app.live import LiveProtection
 from app.moderation import Moderation
 from app.mtproto import MTProto
+from app.removal_guard import serve_guard
 from app.runtime import TelegramRateLimit, background, cleanup, poll
 from app.scans import ScanWorker
 from app.telegram_ui import PremiumEmojiFallback
@@ -86,6 +87,8 @@ async def run(settings: Settings, *, check_storage: bool) -> None:
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(poll(bot, dp))
                     tasks.create_task(background(db, bot, scanner, settings))
+                    if settings.operator_channel_id is not None:
+                        tasks.create_task(serve_guard(db, settings.operator_channel_id))
             finally:
                 if mtproto is not None:
                     await mtproto.close()

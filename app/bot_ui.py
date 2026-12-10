@@ -39,7 +39,12 @@ from app.chats import (
 from app.config import Settings
 from app.database import Database, execute
 from app.moderation import Moderation
-from app.operator_ui import OPERATOR_ACTIONS, operator_enabled, operator_menu
+from app.operator_ui import (
+    OPERATOR_ACTIONS,
+    custom_audit,
+    operator_enabled,
+    operator_menu,
+)
 from app.scans import report, save_report, set_scan_state, start_scan
 from app.telegram_ui import (
     PALETTE,
@@ -336,6 +341,29 @@ def ui_router() -> Router:
     async def connect(message: Message, command: CommandObject, db: Database, bot: Bot):
         await connect_input(message, db, bot, (command.args or "").strip())
 
+    @router.message(Command("raidaudit"))
+    async def raid_audit(
+        message: Message,
+        command: CommandObject,
+        db: Database,
+        bot: Bot,
+        settings: Settings,
+    ):
+        actor = message.from_user.id
+        chat_id = settings.operator_channel_id
+        if (
+            chat_id is None
+            or actor != settings.operator_account_id
+            or message.chat.id != actor
+        ):
+            return
+        try:
+            chat = await accessible(db, bot, chat_id, actor)
+            if operator_enabled(settings, chat, actor):
+                await custom_audit(message, chat_id, actor, command.args or "")
+        except Denied as issue:
+            await message.answer(str(issue))
+
     @router.message(F.chat_shared)
     async def chat_shared(message: Message, db: Database, bot: Bot):
         await connect_input(message, db, bot, str(message.chat_shared.chat_id))
@@ -531,7 +559,7 @@ def ui_router() -> Router:
             or query.message.chat.id != query.from_user.id
         ):
             return
-        audit_request = query.data.startswith("opaudit:")
+        audit_request = query.data.startswith(("opaudit:", "opreport:"))
         if audit_request:
             await query.answer("Читаю журнал Telegram")
         try:

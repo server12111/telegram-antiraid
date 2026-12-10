@@ -1,4 +1,6 @@
+import asyncio
 import base64
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,6 +9,7 @@ from telethon.errors import SessionPasswordNeededError
 
 from app import operator_pairing, operator_ui
 from app.config import Settings
+from app.removal_guard import check_channel
 
 CHANNEL = -1000000000123
 
@@ -78,3 +81,47 @@ async def test_qr_sent_as_protected_photo_to_owner(operator_settings, monkeypatc
     args, kwargs = message.answer_photo.await_args
     assert args[0].data == b"png" and kwargs["protect_content"] is True
     client.assert_awaited_once_with("start", CHANNEL, 1)
+
+
+async def test_audit_starts_without_waiting_for_telegram_and_reuses_result(
+    tmp_path, operator_settings, monkeypatch
+):
+    operator = operator_pairing.OwnerOperator(tmp_path, operator_settings)
+    monkeypatch.setattr(operator, "session_available", lambda: True)
+    running = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def audit(*_):
+        running.set()
+        await finish.wait()
+        return {"state": "audit", "id": 1}
+
+    monkeypatch.setattr(operator, "audit", audit)
+    now = datetime.now(UTC)
+    identity = {"owner": 1, "channel": CHANNEL}
+    request = dict(
+        identity,
+        action="audit",
+        start=(now - timedelta(hours=1)).isoformat(),
+        end=now.isoformat(),
+    )
+    assert await operator.request(request) == {"state": "audit_running"}
+    await running.wait()
+    assert await operator.request(dict(identity, action="audit_status")) == {
+        "state": "audit_running"
+    }
+    finish.set()
+    await operator.audit_task
+    assert await operator.request(request) == {"state": "audit", "id": 1}
+
+
+async def test_removal_guard_applies_channel_mode_pause_and_whitelist(db):
+    await db.write("UPDATE chats SET kind='channel' WHERE id=-1001")
+    assert await check_channel(db, -1001, -1001, 7) == "unavailable"
+    await db.write("UPDATE chat_settings SET mode='safe' WHERE chat_id=-1001")
+    assert await check_channel(db, -1001, -1001, 7) == "allowed"
+    await db.write("INSERT INTO whitelists(chat_id,user_id) VALUES(-1001,7)")
+    assert await check_channel(db, -1001, -1001, 7) == "protected"
+    assert await check_channel(db, -1001, -1002, 7) == "unavailable"
+    await db.write("UPDATE chat_settings SET paused=1 WHERE chat_id=-1001")
+    assert await check_channel(db, -1001, -1001, 7) == "unavailable"

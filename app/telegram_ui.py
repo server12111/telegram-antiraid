@@ -75,6 +75,7 @@ BUTTON_DESIGN = {
     "opqr": ("link", "primary"),
     "opstatus": ("refresh", "primary"),
     "opaudit": ("export", "success"),
+    "opreport": ("refresh", "primary"),
     "verify": ("yes", "success"),
 }
 

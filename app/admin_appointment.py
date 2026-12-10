@@ -25,11 +25,15 @@ async def get_member(bot, chat: int, user: int):
     return result
 
 
-async def check_granting_rights(bot, chat: int, actor: int) -> None:
+async def require_actor(bot, chat: int, actor: int):
     try:
-        owner = await require_admin(bot, chat, actor)
+        return await require_admin(bot, chat, actor)
     except (TelegramAPIError, ClientDecodeError, OSError) as issue:
         raise Denied("Telegram не подтвердил права администратора.") from issue
+
+
+async def check_granting_rights(bot, chat: int, actor: int) -> None:
+    owner = await require_actor(bot, chat, actor)
     if owner.status != "creator" and not (
         getattr(owner, "can_promote_members", False)
         and getattr(owner, "can_restrict_members", False)
@@ -53,7 +57,7 @@ async def start_appointment(db: Database, bot, chat: int, actor: int) -> int:
         "SELECT id FROM chats WHERE id=:chat AND kind='channel' AND active=1", chat=chat
     ):
         raise Denied("Назначение доступно в подключённом канале.")
-    await require_admin(bot, chat, actor)
+    await require_actor(bot, chat, actor)
     request_id = randbelow(2**31 - 1) + 1
     await db.write(
         """
@@ -87,7 +91,7 @@ async def prepare_appointment(
     )
     if not state:
         raise Denied("Выбор устарел. Снова откройте карточку канала.")
-    await require_admin(bot, state["chat_id"], actor)
+    await require_actor(bot, state["chat_id"], actor)
     member = await get_member(bot, state["chat_id"], target)
     if not member.user.is_bot and (
         member.status == "creator"
