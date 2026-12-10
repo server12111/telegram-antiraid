@@ -5,7 +5,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import BanChatMember, EditMessageText, SendDocument, SendMessage
 from aiogram.types import KeyboardButtonRequestChat, ReplyKeyboardMarkup
 
-from app.bot_ui import HOME, MAIN_MENU, confirmation_dialog
+from app.bot_ui import HOME, MAIN_MENU, confirmation_dialog, summary_text
 from app.telegram_ui import (
     PALETTE,
     PremiumEmojiFallback,
@@ -30,6 +30,31 @@ def test_home_view_uses_premium_entities_and_colored_actions():
     )
     assert groups.icon_custom_emoji_id == PALETTE["group"][1]
     assert MAIN_MENU.inline_keyboard[1][0].style == "success"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "partial"),
+    [("done", 6235, True), ("done", 200, False), ("running", 6235, False)],
+)
+def test_scan_report_marks_a_completed_incomplete_sample(status, expected, partial):
+    summary = {
+        "id": 1,
+        "status": status,
+        "expected_count": expected,
+        "received": 200,
+        "checked": 200,
+        "known_dates": 200,
+        "photo_count": 0,
+        "allowed": 199,
+        "review": 0,
+        "unavailable": 0,
+        "deleted": 1,
+        "clusters": 0,
+        "error": None,
+    }
+    text = summary_text(summary).as_kwargs()["text"]
+    assert ("завершён частично" in text) is partial
+    assert ("Telegram предоставил 200 из 6235 участников." in text) is partial
 
 
 @pytest.mark.parametrize(

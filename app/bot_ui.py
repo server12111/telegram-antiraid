@@ -171,20 +171,23 @@ def utc(value: int | None) -> str:
 
 def summary_text(summary: dict) -> Text:
     expected = summary["expected_count"]
+    status = summary["status"]
+    received = summary["received"]
+    partial = status == "done" and expected is not None and received < expected
     coverage = (
         f"{min(100, 100 * summary['checked'] / expected):.1f}%"
         if expected
         else "неизвестна"
     )
     lines = [
-        field("Статус", SCAN_STATES[summary["status"]]),
+        field("Статус", "завершён частично" if partial else SCAN_STATES[status]),
         field("Полнота проверки", coverage),
         "",
         Bold("Охват"),
         field(
             "Участников по данным Telegram", expected if expected is not None else "—"
         ),
-        field("Получено уникальных участников", summary["received"]),
+        field("Получено уникальных участников", received),
         field("Проверено профилей", summary["checked"]),
         field("С датой вступления", summary["known_dates"]),
         field("Проверено аватарок", summary["photo_count"]),
@@ -196,8 +199,12 @@ def summary_text(summary: dict) -> Text:
         field("Удалённые аккаунты по данным Telegram", summary["deleted"]),
         field("Временные кластеры", summary["clusters"]),
         "",
-        "Удалений в ходе аудита · 0",
     ]
+    if partial:
+        lines.extend([f"Telegram предоставил {received} из {expected} участников.", ""])
+    lines.append(
+        "DeepScan только анализирует аудиторию. Исключение участников выполняет администратор."
+    )
     if summary["error"]:
         lines.extend(["", summary["error"]])
     return screen("scan", f"DeepScan №{summary['id']}", as_list(*lines))
