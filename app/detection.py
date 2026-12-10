@@ -47,6 +47,9 @@ class Assessment:
     reasons: tuple[str, ...]
 
 
+TELEGRAM_PROFILE_LABEL = "Метки Telegram: "
+
+
 def profile_assessment(
     *, available: bool, deleted: bool, bot: bool, scam: bool, fake: bool
 ) -> Assessment:
@@ -61,7 +64,7 @@ def profile_assessment(
             label for label, present in (("SCAM", scam), ("FAKE", fake)) if present
         ]
         return Assessment(
-            35, "medium", "review", ("Метки Telegram: " + ", ".join(labels),)
+            35, "medium", "review", (TELEGRAM_PROFILE_LABEL + ", ".join(labels),)
         )
     if bot:
         return Assessment(0, "high", "allow", ("Официальный бот Telegram",))

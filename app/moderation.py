@@ -1,3 +1,5 @@
+import asyncio
+import json
 from secrets import token_urlsafe
 from time import time
 
@@ -8,11 +10,13 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
+from telethon.errors import RPCError
 
 from app.chats import ADMINS, Denied, member_present, require_admin
 from app.config import Settings
 from app.database import Database, execute, rows
-from app.detection import DAY, blocked_host
+from app.detection import DAY, TELEGRAM_PROFILE_LABEL, blocked_host
+from app.mtproto import MTProto
 
 CONFIRMATION_SECONDS = 180
 REMOVAL_SECONDS = 300
@@ -20,10 +24,13 @@ REVIEW_MODES = {"safe", "intelligent", "advertising"}
 
 
 class Moderation:
-    def __init__(self, db: Database, bot, settings: Settings) -> None:
+    def __init__(
+        self, db: Database, bot, settings: Settings, mtproto: MTProto | None = None
+    ) -> None:
         self.db = db
         self.bot = bot
         self.settings = settings
+        self.mtproto = mtproto
 
     def review_actionable(self, review: dict, now: int) -> bool:
         domain = review["source_domain"]
@@ -42,10 +49,17 @@ class Moderation:
         *,
         review_id: int | None = None,
         target: int | None = None,
+        scan_job_id: int | None = None,
     ) -> dict:
         if not actor or action not in {"ban", "remove", "unban"}:
             raise Denied("Для действия требуется подтверждение администратора.")
         await self._check_permissions(chat, actor)
+        if scan_job_id is not None:
+            if action != "remove" or review_id is not None or not target:
+                raise Denied(
+                    "Из DeepScan можно подтвердить только исключение участника."
+                )
+            await self._verify_scan_target(chat, scan_job_id, target)
         token = token_urlsafe(18)
         source_message_id = None
         async with self.db.transaction() as connection:
@@ -53,7 +67,7 @@ class Moderation:
             if action == "unban":
                 if review_id is not None or not target:
                     raise Denied("Укажите участника для снятия блокировки.")
-            else:
+            elif scan_job_id is None:
                 review = await self._get_review(connection, chat, review_id, now)
                 target = review["user_id"]
                 source_message_id = review["source_message_id"]
@@ -71,8 +85,8 @@ class Moderation:
             await execute(
                 connection,
                 """
-                INSERT INTO moderation_confirmations(token,chat_id,target_id,actor_id,action,review_id,expires_at)
-                VALUES(:token,:chat,:target,:actor,:action,:review,:expires)
+                INSERT INTO moderation_confirmations(token,chat_id,target_id,actor_id,action,review_id,expires_at,scan_job_id)
+                VALUES(:token,:chat,:target,:actor,:action,:review,:expires,:scan)
             """,
                 token=token,
                 chat=chat,
@@ -81,9 +95,12 @@ class Moderation:
                 action=action,
                 review=review_id,
                 expires=now + CONFIRMATION_SECONDS,
+                scan=scan_job_id,
             )
         try:
             member = await self._get_target(chat, target)
+            if scan_job_id is not None and not member_present(member):
+                raise Denied("Участник уже покинул чат или заблокирован.")
         except Denied:
             await self.cancel(chat, actor, token)
             raise
@@ -107,6 +124,7 @@ class Moderation:
             "chat_title": state["title"],
             "chat_kind": state["kind"],
             "source_message_id": source_message_id,
+            "scan_job_id": scan_job_id,
         }
 
     async def cancel(self, chat: int, actor: int, token: str) -> None:
@@ -143,6 +161,8 @@ class Moderation:
                 raise Denied("Участник не заблокирован.")
             if action != "unban" and not member_present(target):
                 raise Denied("Участник уже покинул чат или заблокирован.")
+            if intent["scan_job_id"] is not None:
+                await self._verify_scan_target(chat, intent["scan_job_id"], target_id)
             action_id = await self._reserve(intent)
         except Denied:
             await self.cancel(chat, actor, token)
@@ -220,6 +240,59 @@ class Moderation:
             )
         return review[0]
 
+    async def _get_scan_profile(self, connection, chat, job, target, now):
+        profiles = await rows(
+            connection,
+            """
+            SELECT m.reasons,m.joined_at,c.username FROM scan_members m
+            JOIN scan_jobs j ON j.id=m.job_id JOIN chats c ON c.id=j.chat_id
+            WHERE j.id=:job AND j.chat_id=:chat AND c.active=1
+            AND c.kind IN ('channel','supergroup') AND j.status='done'
+            AND j.finished_at BETWEEN :since AND :now AND m.user_id=:target
+            AND m.assessment='review' AND m.contacted_profile=1 AND m.deleted=0 AND m.is_bot=0
+            AND m.joined_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM scan_jobs newer WHERE newer.chat_id=j.chat_id
+                            AND newer.status='done' AND newer.id>j.id)
+            AND NOT EXISTS (SELECT 1 FROM member_events e WHERE e.chat_id=j.chat_id
+                            AND e.user_id=m.user_id AND e.kind IN ('join','leave')
+                            AND e.happened_at>=j.created_at)
+            """,
+            chat=chat,
+            job=job,
+            target=target,
+            since=now - DAY,
+            now=now,
+        )
+        if not profiles or not any(
+            reason.startswith(TELEGRAM_PROFILE_LABEL)
+            for reason in json.loads(profiles[0]["reasons"])
+        ):
+            raise Denied(
+                "Нужен свежий профиль с меткой SCAM или FAKE из последнего аудита."
+            )
+        return profiles[0]
+
+    async def _verify_scan_target(self, chat: int, job: int, target: int) -> None:
+        if self.mtproto is None:
+            raise Denied("Проверка Telegram для профилей DeepScan недоступна.")
+        async with self.db.engine.connect() as connection:
+            profile = await self._get_scan_profile(
+                connection, chat, job, target, int(time())
+            )
+        try:
+            async with asyncio.timeout(8):
+                flagged = await self.mtproto.has_profile_flag(
+                    chat, profile["username"], target, profile["joined_at"]
+                )
+        except (RPCError, OSError, ValueError) as issue:
+            raise Denied(
+                "Telegram не подтвердил данные участника. Исключение отменено."
+            ) from issue
+        if not flagged:
+            raise Denied(
+                "Telegram больше не подтверждает метку или дату вступления. Исключение отменено."
+            )
+
     async def _check_state(
         self, connection, chat: int, target: int, action: str
     ) -> dict:
@@ -249,10 +322,17 @@ class Moderation:
             intent[key] for key in ("chat_id", "actor_id", "target_id", "action")
         )
         review_id = intent["review_id"]
+        scan_job_id = intent["scan_job_id"]
         async with self.db.transaction() as connection:
             now = int(time())
             await self._check_state(connection, chat, target, action)
-            if action == "unban":
+            if scan_job_id is not None:
+                if action != "remove" or review_id is not None:
+                    raise Denied("Откройте подтверждение из свежего отчёта DeepScan.")
+                await self._get_scan_profile(connection, chat, scan_job_id, target, now)
+                action_key = f"scan:{chat}:{scan_job_id}:{target}"
+                reason = f"Администратор подтвердил метку Telegram из DeepScan №{scan_job_id}"
+            elif action == "unban":
                 action_key = f"unban:{intent['token']}"
                 reason = "Снятие блокировки по подтверждению администратора"
             else:

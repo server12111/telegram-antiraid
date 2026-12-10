@@ -48,6 +48,7 @@ class MTProto:
         self.photo_samples_per_page = settings.photo_samples_per_page
         self.photo_cache: OrderedDict[int, Fingerprint | None] = OrderedDict()
         self.verified_session = False
+        self._connection_lock = asyncio.Lock()
         self.client = TelegramClient(
             ChatSession(str(settings.sessions_dir / f"bot-{bot_id}")),
             settings.api_id,
@@ -62,16 +63,62 @@ class MTProto:
         self.verified_session = False
         await self.client.disconnect()
 
+    async def _connect(self) -> None:
+        async with self._connection_lock:
+            if not self.client.is_connected() or not self.verified_session:
+                await self.client.start(bot_token=self.token)
+                me = await self.client.get_me()
+                if not me or me.id != self.bot_id or not me.bot:
+                    await self.close()
+                    raise PermissionError("MTProto session identity mismatch")
+                self.verified_session = True
+
+    async def _channel(
+        self, chat_id: int, username: str | None
+    ) -> types.InputPeerChannel:
+        try:
+            peer = await self.client.get_input_entity(chat_id)
+        except ValueError:
+            if not username:
+                raise
+            peer = await self.client.get_input_entity("@" + username)
+        if (
+            not isinstance(peer, types.InputPeerChannel)
+            or utils.get_peer_id(peer) != chat_id
+        ):
+            raise ValueError("MTProto peer does not match requested chat")
+        return peer
+
+    async def has_profile_flag(
+        self, chat_id: int, username: str | None, user_id: int, joined_at: int
+    ) -> bool:
+        await self._connect()
+        peer = await self._channel(chat_id, username)
+        result = await self.client(
+            functions.channels.GetParticipantRequest(
+                peer, types.InputPeerUser(user_id, 0)
+            )
+        )
+        participant = result.participant
+        if (
+            not isinstance(participant, types.ChannelParticipant)
+            or participant.user_id != user_id
+        ):
+            return False
+        if int(participant.date.timestamp()) != joined_at:
+            return False
+        return any(
+            isinstance(user, types.User)
+            and user.id == user_id
+            and not (user.min or user.deleted or user.bot)
+            and bool(user.scam or user.fake)
+            for user in result.users
+        )
+
     async def page(
         self, chat_id: int, kind: str, username: str | None, offset: int
     ) -> ScanPage:
-        if not self.client.is_connected() or not self.verified_session:
-            await self.client.start(bot_token=self.token)
-            me = await self.client.get_me()
-            if not me or me.id != self.bot_id or not me.bot:
-                await self.close()
-                raise PermissionError("MTProto session identity mismatch")
-            self.verified_session = True
+        await self._connect()
 
         if kind == "group":
             raw_id, peer_kind = utils.resolve_id(chat_id)
@@ -86,17 +133,7 @@ class MTProto:
             users = full.users
             done = True
         else:
-            try:
-                peer = await self.client.get_input_entity(chat_id)
-            except ValueError:
-                if not username:
-                    raise
-                peer = await self.client.get_input_entity("@" + username)
-            if (
-                not isinstance(peer, types.InputPeerChannel)
-                or utils.get_peer_id(peer) != chat_id
-            ):
-                raise ValueError("MTProto peer does not match requested chat")
+            peer = await self._channel(chat_id, username)
             result = await self.client(
                 functions.channels.GetParticipantsRequest(
                     peer,

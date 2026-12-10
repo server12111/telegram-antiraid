@@ -13,6 +13,7 @@ from aiogram.methods import BanChatMember, GetChatMember
 from pydantic import SecretStr
 
 from app import __main__ as application
+from app.bot_ui import navigate
 from app.challenges import approve_request, challenge_request, verify_request
 from app.chats import Denied, connect_chat, deactivate_chat
 from app.live import LiveProtection, MemberEvent
@@ -160,6 +161,72 @@ async def test_same_review_cannot_be_confirmed_by_two_admins(db, bot, moderation
     assert sum(isinstance(result, str) for result in results) == 1
     assert sum(isinstance(result, Denied) for result in results) == 2
     bot.ban_chat_member.assert_awaited_once_with(-1001, 8, revoke_messages=False)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["confirmed", "label removed", "whitelisted", "avatar"]
+)
+async def test_scan_removal_rechecks_current_evidence(db, bot, moderation, outcome):
+    now = int(time())
+    job = await start_scan(db, -1001, 1)
+    await db.write("UPDATE scan_jobs SET status='done',finished_at=:now", now=now)
+    reasons = (
+        '["Метки Telegram: FAKE"]' if outcome != "avatar" else '["Сходство аватарок"]'
+    )
+    await db.write(
+        """
+        INSERT INTO scan_members(job_id,user_id,joined_at,deleted,is_bot,contacted_profile,assessment,reasons)
+        VALUES(:job,8,:joined,0,0,1,'review',:reasons)
+        """,
+        job=job,
+        joined=now - 100,
+        reasons=reasons,
+    )
+    verify = AsyncMock(return_value=True)
+    moderation.mtproto = SimpleNamespace(has_profile_flag=verify)
+    if outcome == "avatar":
+        with pytest.raises(Denied):
+            await moderation.prepare(-1001, 1, "remove", scan_job_id=job, target=8)
+        verify.assert_not_awaited()
+        bot.ban_chat_member.assert_not_awaited()
+        return
+
+    if outcome == "confirmed":
+        query = SimpleNamespace(
+            data=f"profiles:-1001:{job}",
+            from_user=SimpleNamespace(id=1),
+            message=SimpleNamespace(edit_text=AsyncMock()),
+        )
+        await navigate(query, db, bot, moderation.settings, moderation)
+        markup = query.message.edit_text.await_args.kwargs["reply_markup"]
+        query.data = markup.inline_keyboard[0][0].callback_data
+        await navigate(query, db, bot, moderation.settings, moderation)
+        preview = query.message.edit_text.await_args.kwargs
+        assert "DeepScan №" in preview["text"]
+        query.data = preview["reply_markup"].inline_keyboard[0][0].callback_data
+        token = query.data.rsplit(":", 1)[1]
+    else:
+        intent = await moderation.prepare(-1001, 1, "remove", scan_job_id=job, target=8)
+        assert intent["scan_job_id"] == job
+        token = intent["token"]
+    bot.ban_chat_member.assert_not_awaited()
+    if outcome == "label removed":
+        verify.return_value = False
+    if outcome == "whitelisted":
+        await db.write("INSERT INTO whitelists VALUES(-1001,8)")
+    if outcome != "confirmed":
+        with pytest.raises(Denied):
+            await moderation.perform(-1001, 1, token)
+        bot.ban_chat_member.assert_not_awaited()
+        return
+
+    await navigate(query, db, bot, moderation.settings, moderation)
+    bot.ban_chat_member.assert_awaited_once()
+    assert bot.ban_chat_member.await_args.args == (-1001, 8)
+    assert verify.await_count == 2
+    with pytest.raises(Denied):
+        await moderation.perform(-1001, 1, token)
+    assert await db.one("SELECT status FROM moderation_actions") == {"status": "done"}
 
 
 async def test_confirmation_is_bound_to_chat_actor_and_expiry(db, bot, moderation):
