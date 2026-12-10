@@ -66,6 +66,7 @@ async def test_snapshot_reads_pages_and_uses_the_channel_total():
         types.ChannelParticipant(user_id=user, date=START) for user in range(1, 201)
     ]
     second = [first[-1], types.ChannelParticipant(user_id=201, date=END)]
+    first[-1] = SimpleNamespace(user_id=200)
     offsets = []
     pages = iter((first, second, []))
 
@@ -140,6 +141,24 @@ def test_export_has_no_approvals_and_rejects_users_from_outside_the_audit(tmp_pa
         )
         with pytest.raises(OperatorError, match="Проверьте ID"):
             read_approved(database, audit, path)
+
+
+@pytest.mark.parametrize("replacement", [(60, "direct"), (0, "participant_snapshot")])
+def test_approval_cannot_be_reused_after_join_or_source_changes(tmp_path, replacement):
+    shifted, source = replacement
+    with closing(open_journal(tmp_path / "operator.sqlite3")) as database:
+        stamp = int(START.timestamp())
+        old = save_audit(database, 1, CHANNEL, START, END, {7: (stamp, "direct")})
+        current = save_audit(
+            database, 1, CHANNEL, START, END, {7: (stamp + shifted, source)}
+        )
+        path = tmp_path / "approved.csv"
+        export_candidates(database, old, path)
+        text = path.read_text(encoding="utf-8").rstrip("\n") + "подтверждено\n"
+        path.write_text(text, encoding="utf-8")
+        assert read_approved(database, old, path) == {7: "подтверждено"}
+        with pytest.raises(OperatorError, match="Дата вступления или источник"):
+            read_approved(database, current, path)
 
 
 @pytest.mark.parametrize(

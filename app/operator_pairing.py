@@ -72,7 +72,7 @@ class OwnerOperator:
         self.lock = asyncio.Lock()
         self.attempt: asyncio.Task | None = None
         self.audit_task: asyncio.Task | None = None
-        self.audit_window: tuple[datetime, datetime, bool] | None = None
+        self.audit_account: int | None = None
         self.state = "ready" if self.session_available() else "none"
 
     def session_available(self) -> bool:
@@ -175,7 +175,12 @@ class OwnerOperator:
         return {"state": "waiting", "image": image}
 
     async def audit(
-        self, start: datetime, end: datetime, participants: bool = False
+        self,
+        start: datetime,
+        end: datetime,
+        participants: bool = False,
+        *,
+        paired_account: int | None = None,
     ) -> dict:
         now = datetime.now(UTC)
         if not start < end <= now:
@@ -185,6 +190,8 @@ class OwnerOperator:
             expected = self.connected_account()
             if expected is None:
                 return {"state": "none"}
+            if paired_account is not None and expected != paired_account:
+                return {"state": "account_changed"}
             client = self.client(str(path))
             try:
                 await client.connect()
@@ -228,11 +235,13 @@ class OwnerOperator:
         return {"state": self.state}
 
     async def run_audit(
-        self, start: datetime, end: datetime, participants: bool
+        self, start: datetime, end: datetime, participants: bool, account: int
     ) -> dict:
         try:
             async with asyncio.timeout(180):
-                return await self.audit(start, end, participants)
+                return await self.audit(
+                    start, end, participants, paired_account=account
+                )
         except FloodWaitError as issue:
             return {"state": "flood", "seconds": issue.seconds}
         except Timeout:
@@ -241,7 +250,11 @@ class OwnerOperator:
             return {"state": "failed"}
 
     def audit_status(self) -> dict:
-        if self.audit_task is None:
+        connected = self.connected_account()
+        using_current_result = self.audit_account == connected or (
+            connected is None and self.state == "reauthorize"
+        )
+        if self.audit_task is None or not using_current_result:
             journal = self.directory / "operator.sqlite3"
             if journal.is_file():
                 with closing(
@@ -253,8 +266,7 @@ class OwnerOperator:
                         FROM audits a WHERE a.account_id=? AND a.channel_id=? ORDER BY a.id DESC
                         """,
                         (
-                            self.connected_account()
-                            or self.settings.operator_account_id,
+                            connected or self.settings.operator_account_id,
                             self.settings.operator_channel_id,
                         ),
                     )
@@ -303,19 +315,20 @@ class OwnerOperator:
                 now = datetime.now(UTC)
                 if not start < end <= now:
                     return {"state": "outside_window"}
-                if not self.session_available():
+                account = self.connected_account()
+                if account is None:
                     return {"state": self.state}
                 if self.audit_task and not self.audit_task.done():
-                    return {"state": "audit_running"}
+                    return {
+                        "state": "audit_running"
+                        if self.audit_account == account
+                        else "busy"
+                    }
                 participants = request.get("participants") is True
-                window = (start, end, participants)
-                if (
-                    self.audit_window == window
-                    and self.audit_status()["state"] == "audit"
-                ):
-                    return self.audit_status()
-                self.audit_window = window
-                self.audit_task = asyncio.create_task(self.run_audit(*window))
+                self.audit_account = account
+                self.audit_task = asyncio.create_task(
+                    self.run_audit(start, end, participants, account)
+                )
                 return {"state": "audit_running"}
         return {"state": "denied"}
 

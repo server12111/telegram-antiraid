@@ -130,18 +130,21 @@ async def test_terminal_login_keeps_selected_secondary_session(
     client.log_out.assert_not_awaited()
 
 
-async def test_audit_starts_without_waiting_for_telegram_and_reuses_result(
+async def test_audit_stays_in_background_and_new_request_refreshes_result(
     tmp_path, operator_settings, monkeypatch
 ):
     operator = operator_pairing.OwnerOperator(tmp_path, operator_settings)
-    monkeypatch.setattr(operator, "session_available", lambda: True)
+    account = 1
+    monkeypatch.setattr(operator, "connected_account", lambda: account)
     running = asyncio.Event()
     finish = asyncio.Event()
+    accounts = []
 
-    async def audit(*_):
+    async def audit(*_, paired_account):
+        accounts.append(paired_account)
         running.set()
         await finish.wait()
-        return {"state": "audit", "id": 1}
+        return {"state": "audit", "id": len(accounts)}
 
     monkeypatch.setattr(operator, "audit", audit)
     now = datetime.now(UTC)
@@ -159,7 +162,23 @@ async def test_audit_starts_without_waiting_for_telegram_and_reuses_result(
     }
     finish.set()
     await operator.audit_task
-    assert await operator.request(request) == {"state": "audit", "id": 1}
+    assert await operator.request(dict(identity, action="audit_status")) == {
+        "state": "audit",
+        "id": 1,
+    }
+    assert await operator.request(request) == {"state": "audit_running"}
+    await operator.audit_task
+    assert await operator.request(dict(identity, action="audit_status")) == {
+        "state": "audit",
+        "id": 2,
+    }
+    account = 2
+    assert await operator.request(dict(identity, action="audit_status")) == {
+        "state": "no_audit"
+    }
+    assert await operator.request(request) == {"state": "audit_running"}
+    await operator.audit_task
+    assert accounts == [1, 1, 2]
 
 
 async def test_removal_guard_applies_channel_mode_pause_and_whitelist(db):

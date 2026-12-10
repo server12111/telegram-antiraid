@@ -193,9 +193,8 @@ async def collect_subscribers(client, channel) -> SubscriberSnapshot:
             if not user or user <= 0:
                 continue
             date = member.date if isinstance(member, types.ChannelParticipant) else None
-            subscribers.setdefault(
-                user, int(date.timestamp()) if date is not None else None
-            )
+            if subscribers.get(user) is None:
+                subscribers[user] = int(date.timestamp()) if date is not None else None
         if len(subscribers) == previous:
             break
         offset += len(page.participants)
@@ -286,9 +285,9 @@ def export_candidates(database, audit: int, path: Path, snapshot=None) -> None:
 
 def read_approved(database, audit: int, path: Path) -> dict[int, str]:
     known = {
-        row[0]
-        for row in database.execute(
-            "SELECT user_id FROM candidates WHERE audit_id=?", (audit,)
+        user: (joined, source)
+        for user, joined, source in database.execute(
+            "SELECT user_id,joined_at,source FROM candidates WHERE audit_id=?", (audit,)
         )
     }
     selected = {}
@@ -300,6 +299,8 @@ def read_approved(database, audit: int, path: Path) -> dict[int, str]:
             evidence = (row.get("evidence") or "").strip()
             if not evidence:
                 continue
+            if None in row or any(row[field] is None for field in AUDIT_FIELDS):
+                raise OperatorError(f"Неверный формат CSV в строке {reader.line_num}.")
             try:
                 user = int(row["user_id"])
             except (TypeError, ValueError) as issue:
@@ -309,6 +310,16 @@ def read_approved(database, audit: int, path: Path) -> dict[int, str]:
             if user not in known or user in selected or len(evidence) > 500:
                 raise OperatorError(
                     f"Проверьте ID, дубликат или основание в строке {reader.line_num}."
+                )
+            try:
+                source_joined_at = parse_timestamp(row["joined_at"]).timestamp()
+            except (argparse.ArgumentTypeError, OSError, OverflowError) as issue:
+                raise OperatorError(
+                    f"Неверная дата вступления в строке {reader.line_num}."
+                ) from issue
+            if (source_joined_at, row["source"]) != known[user]:
+                raise OperatorError(
+                    f"Дата вступления или источник не совпадают с аудитом в строке {reader.line_num}."
                 )
             selected[user] = evidence
     if not selected:
