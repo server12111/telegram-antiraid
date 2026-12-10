@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime
 from errno import EROFS
 from pathlib import Path
 from typing import Annotated
@@ -19,6 +20,10 @@ class Settings(BaseSettings):
     bot_token: SecretStr | None = None
     api_id: int | None = Field(default=None, gt=0)
     api_hash: SecretStr | None = None
+    operator_account_id: int | None = Field(default=None, gt=0, lt=2**52)
+    operator_channel_id: int | None = Field(default=None, lt=0)
+    operator_audit_start: datetime | None = None
+    operator_audit_end: datetime | None = None
     service_admin_ids: Annotated[set[TelegramUserId], NoDecode] = Field(
         default_factory=set
     )

@@ -23,6 +23,8 @@ from telethon.errors import (
 from app.config import DATA_DIR, Settings
 
 AUDIT_FIELDS = ("user_id", "joined_at", "source", "evidence")
+OWNER_SESSION = "owner.session"
+OWNER_READY = "owner.ready"
 JOIN_TYPES = {
     types.ChannelAdminLogEventActionParticipantJoin: "direct",
     types.ChannelAdminLogEventActionParticipantJoinByInvite: "invite_link",
@@ -246,7 +248,7 @@ async def remove_approved(client, database, channel, audit, selected) -> int:
     return removed
 
 
-async def run(args, client, database, directory) -> None:
+async def run(args, client, database, directory, settings) -> None:
     await client.connect()
     try:
         if args.command == "login" and not await client.is_user_authorized():
@@ -259,7 +261,17 @@ async def run(args, client, database, directory) -> None:
             raise OperatorError(
                 "Войдите под отдельным аккаунтом администратора командой login."
             )
+        if (
+            settings.operator_account_id is not None
+            and me.id != settings.operator_account_id
+        ):
+            if args.command == "login":
+                await client.log_out()
+            raise OperatorError("Войдите под настроенным аккаунтом владельца канала.")
         if args.command == "login":
+            if settings.operator_channel_id is not None:
+                await channel_access(client, settings.operator_channel_id, remove=True)
+                (directory / OWNER_READY).touch(mode=0o600)
             print(f"Аккаунт администратора подключён · {me.id}")
         elif args.command == "audit":
             now = datetime.now(UTC)
@@ -346,15 +358,20 @@ def main() -> None:
             FileLock(str(directory / "operator.lock"), timeout=0),
             closing(open_journal(directory / "operator.sqlite3")) as database,
         ):
+            session = directory / (
+                OWNER_SESSION
+                if settings.operator_account_id is not None
+                else "administrator.session"
+            )
             client = TelegramClient(
-                str(directory / "administrator"),
+                str(session),
                 settings.api_id,
                 settings.api_hash.get_secret_value(),
                 receive_updates=False,
                 flood_sleep_threshold=0,
                 request_retries=0,
             )
-            asyncio.run(run(args, client, database, directory))
+            asyncio.run(run(args, client, database, directory, settings))
     except FloodWaitError as issue:
         raise SystemExit(
             f"Лимит Telegram. Возобновите не раньше чем через {issue.seconds} с."

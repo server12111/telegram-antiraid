@@ -71,6 +71,10 @@ BUTTON_DESIGN = {
     "adminadd": ("add", "primary"),
     "adminok": ("yes", "success"),
     "admincancel": ("close", None),
+    "opaccount": ("profile", "primary"),
+    "opqr": ("link", "primary"),
+    "opstatus": ("refresh", "primary"),
+    "opaudit": ("export", "success"),
     "verify": ("yes", "success"),
 }
 

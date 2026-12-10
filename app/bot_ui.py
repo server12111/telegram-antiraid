@@ -39,6 +39,7 @@ from app.chats import (
 from app.config import Settings
 from app.database import Database, execute
 from app.moderation import Moderation
+from app.operator_ui import OPERATOR_ACTIONS, operator_enabled, operator_menu
 from app.scans import report, save_report, set_scan_state, start_scan
 from app.telegram_ui import (
     PALETTE,
@@ -260,7 +261,13 @@ async def display(
             raise
 
 
-async def chat_card(query: CallbackQuery, db: Database, bot: Bot, chat: dict) -> None:
+async def chat_card(
+    query: CallbackQuery,
+    db: Database,
+    bot: Bot,
+    chat: dict,
+    settings: Settings | None = None,
+) -> None:
     chat_id = chat["id"]
     counts = await db.one(
         """
@@ -299,6 +306,9 @@ async def chat_card(query: CallbackQuery, db: Database, bot: Bot, chat: dict) ->
             [("DeepScan", f"scan:{chat_id}"), ("Проверка", f"review:{chat_id}:0")],
             [("Инциденты", f"incidents:{chat_id}"), ("Статистика", f"stats:{chat_id}")],
             [("Кампании", f"campaigns:{chat_id}"), ("Журнал", f"journal:{chat_id}")],
+            [("Аккаунт для аудита", f"opaccount:{chat_id}")]
+            if settings and operator_enabled(settings, chat, query.from_user.id)
+            else [],
             [("Добавить администратора", f"adminadd:{chat_id}")]
             if chat["kind"] == "channel"
             else [],
@@ -521,15 +531,24 @@ def ui_router() -> Router:
             or query.message.chat.id != query.from_user.id
         ):
             return
+        audit_request = query.data.startswith("opaudit:")
+        if audit_request:
+            await query.answer("Читаю журнал Telegram")
         try:
             await navigate(query, db, bot, settings, moderation)
-            await query.answer()
+            if not audit_request:
+                await query.answer()
         except Denied as issue:
-            await query.answer(str(issue)[:190], show_alert=True)
+            if audit_request:
+                await query.message.answer(str(issue))
+            else:
+                await query.answer(str(issue)[:190], show_alert=True)
         except (TelegramForbiddenError, TelegramBadRequest):
-            await query.answer(
-                "Telegram отклонил запрос. Проверьте права бота.", show_alert=True
-            )
+            warning = "Telegram отклонил запрос. Проверьте права бота."
+            if audit_request:
+                await query.message.answer(warning)
+            else:
+                await query.answer(warning, show_alert=True)
 
     return router
 
@@ -625,7 +644,9 @@ async def navigate(
     chat = await accessible(db, bot, chat_id, actor)
     back = [("К чату", f"chat:{chat_id}")]
     if action == "chat":
-        await chat_card(query, db, bot, chat)
+        await chat_card(query, db, bot, chat, settings)
+    elif action in OPERATOR_ACTIONS and not tail:
+        await operator_menu(query, settings, chat, actor, action)
     elif action == "adminadd" and not tail:
         request_id = await start_appointment(db, bot, chat_id, actor)
         await query.message.answer(
@@ -969,7 +990,9 @@ async def settings_menu(
                 action=audit,
                 at=int(time()),
             )
-        await chat_card(query, db, bot, await accessible(db, bot, chat_id, actor))
+        await chat_card(
+            query, db, bot, await accessible(db, bot, chat_id, actor), settings
+        )
         return
     mode_buttons = [
         [(label, f"mode:{chat_id}:{mode}")] for mode, label in MODES.items()
