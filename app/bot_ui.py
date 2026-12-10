@@ -41,9 +41,11 @@ from app.database import Database, execute
 from app.moderation import Moderation
 from app.operator_ui import (
     OPERATOR_ACTIONS,
+    OPERATOR_PICKER_ID,
     custom_audit,
     operator_enabled,
     operator_menu,
+    select_operator_account,
 )
 from app.scans import report, save_report, set_scan_state, start_scan
 from app.telegram_ui import (
@@ -369,13 +371,24 @@ def ui_router() -> Router:
         await connect_input(message, db, bot, str(message.chat_shared.chat_id))
 
     @router.message(F.users_shared)
-    async def admin_selected(message: Message, db: Database, bot: Bot):
+    async def admin_selected(
+        message: Message, db: Database, bot: Bot, settings: Settings
+    ):
         if message.chat.id != message.from_user.id:
             return
         try:
             selection = message.users_shared
             if len(selection.users) != 1:
                 raise Denied("Выберите одного подписчика.")
+            if selection.request_id == OPERATOR_PICKER_ID:
+                actor, chat_id = message.from_user.id, settings.operator_channel_id
+                if chat_id is None or actor != settings.operator_account_id:
+                    return
+                channel = await accessible(db, bot, chat_id, actor)
+                await select_operator_account(
+                    message, bot, settings, channel, selection.users[0].user_id
+                )
+                return
             intent = await prepare_appointment(
                 db,
                 bot,

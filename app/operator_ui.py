@@ -1,22 +1,33 @@
 import base64
 from argparse import ArgumentTypeError
 
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from aiogram.utils.formatting import Code, Text
 
+from app.admin_appointment import get_member
 from app.chats import Denied
 from app.config import Settings
 from app.operator_pairing import send_request
 from app.raid_operator import parse_timestamp
 from app.telegram_ui import keyboard, screen
 
-OPERATOR_ACTIONS = {"opaccount", "opqr", "opstatus", "opaudit", "opreport"}
+OPERATOR_ACTIONS = {"opaccount", "opselect", "opqr", "opstatus", "opaudit", "opreport"}
+OPERATOR_PICKER_ID = -1
 STATES = {
     "none": "Аккаунт ещё не подключён. Запросите QR-код.",
     "waiting": "Telegram ждёт подтверждения входа. QR действует около 30 секунд.",
     "expired": "Срок QR-кода истёк. Запросите новый.",
-    "ready": "Аккаунт владельца подключён.",
-    "wrong_account": "QR подтвердил другой аккаунт. Отсканируйте код аккаунтом владельца канала.",
+    "ready": "Аккаунт для аудита подключён.",
+    "connected_other": "Другой аккаунт уже подключён. Завершите его сессию в Telegram → Настройки → Устройства и выберите новый аккаунт снова.",
+    "wrong_account": "QR подтвердил другой аккаунт. Выберите нужный аккаунт и запросите новый QR.",
     "two_factor": "Telegram запрашивает пароль двухэтапной защиты. Для такого входа используйте личный SSH-терминал.",
     "outside_window": "Этот интервал вышел за пределы 48 часов в журнале Telegram.",
     "reauthorize": "Сессия Telegram закончилась. Подключите аккаунт снова.",
@@ -81,6 +92,57 @@ async def custom_audit(
     await send_audit_result(message, chat_id, result)
 
 
+async def send_login_qr(
+    message: Message, chat_id: int, result: dict, label: str
+) -> str | None:
+    if result.get("image"):
+        await message.answer_photo(
+            BufferedInputFile(
+                base64.b64decode(result["image"]), filename="telegram-login.png"
+            ),
+            caption=f"Подтверди вход аккаунтом «{label}» в Telegram. QR действует около 30 секунд.",
+            protect_content=True,
+            reply_markup=keyboard([("Проверить вход", f"opstatus:{chat_id}")]),
+        )
+        return None
+    return STATES.get(result["state"], "Telegram не подтвердил подключение.")
+
+
+async def select_operator_account(
+    message: Message, bot, settings: Settings, channel: dict, target: int
+) -> None:
+    actor = message.from_user.id
+    if not operator_enabled(settings, channel, actor):
+        raise Denied("Выбор аккаунта доступен владельцу канала.")
+    chat_id = channel["id"]
+    member = await get_member(bot, chat_id, target)
+    if member.user.is_bot or not (
+        member.status == "creator"
+        or member.status == "administrator"
+        and getattr(member, "can_restrict_members", False)
+    ):
+        raise Denied(
+            "Сначала назначьте этот аккаунт администратором с правом исключать подписчиков."
+        )
+    name = "".join(
+        character
+        for character in (getattr(member.user, "first_name", "") or "")
+        if character.isprintable()
+    ).strip()[:80]
+    await message.answer(
+        "Аккаунт для входа выбран.", reply_markup=ReplyKeyboardRemove()
+    )
+    result = await send_request("start", chat_id, actor, target=target)
+    body = await send_login_qr(
+        message, chat_id, result, name or "выбранный администратор"
+    )
+    if body:
+        await message.answer(
+            body,
+            reply_markup=keyboard([("Аккаунт для аудита", f"opaccount:{chat_id}")]),
+        )
+
+
 async def operator_menu(
     query: CallbackQuery, settings: Settings, channel: dict, actor: int, action: str
 ) -> None:
@@ -90,30 +152,48 @@ async def operator_menu(
     back = [("К чату", f"chat:{chat_id}")]
     audit_available = settings.operator_audit_start and settings.operator_audit_end
     controls = keyboard(
-        [("Получить QR", f"opqr:{chat_id}"), ("Проверить вход", f"opstatus:{chat_id}")],
+        [
+            ("Выбрать аккаунт", f"opselect:{chat_id}"),
+            ("Проверить вход", f"opstatus:{chat_id}"),
+        ],
+        [("QR для владельца", f"opqr:{chat_id}")],
         [("Выгрузить вступления", f"opaudit:{chat_id}")] if audit_available else [],
         [("Проверить выгрузку", f"opreport:{chat_id}")],
         back,
     )
     if action == "opaccount":
         body = (
-            "Подтверждение QR создаст сессию твоего аккаунта Telegram на сервере. "
+            "Выбери свой второй аккаунт, который уже администрирует канал. "
+            "Подтверждение QR создаст сессию выбранного аккаунта на сервере. "
             "Открой QR на другом экране и отсканируй его через Telegram → Настройки → Устройства. "
             "Другой интервал можно задать командой /raidaudit."
         )
+    elif action == "opselect":
+        await query.message.answer(
+            "Выбери аккаунт администратора канала для аудита.",
+            reply_markup=ReplyKeyboardMarkup(
+                resize_keyboard=True,
+                one_time_keyboard=True,
+                keyboard=[
+                    [
+                        KeyboardButton(
+                            text="Выбрать аккаунт",
+                            request_users=KeyboardButtonRequestUsers(
+                                request_id=OPERATOR_PICKER_ID,
+                                user_is_bot=False,
+                                max_quantity=1,
+                            ),
+                        )
+                    ]
+                ],
+            ),
+        )
+        return
     elif action == "opqr":
         result = await send_request("start", chat_id, actor)
-        if result.get("image"):
-            await query.message.answer_photo(
-                BufferedInputFile(
-                    base64.b64decode(result["image"]), filename="telegram-login.png"
-                ),
-                caption="Подтверди вход своим аккаунтом владельца в Telegram. QR действует около 30 секунд.",
-                protect_content=True,
-                reply_markup=keyboard([("Проверить вход", f"opstatus:{chat_id}")]),
-            )
+        body = await send_login_qr(query.message, chat_id, result, "владелец канала")
+        if body is None:
             return
-        body = STATES.get(result["state"], "Telegram не подтвердил подключение.")
     elif action == "opaudit":
         if not audit_available:
             raise Denied("Интервал аудита пока не задан.")

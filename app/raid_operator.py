@@ -27,6 +27,7 @@ from app.removal_guard import guard_status
 AUDIT_FIELDS = ("user_id", "joined_at", "source", "evidence")
 OWNER_SESSION = "owner.session"
 OWNER_READY = "owner.ready"
+OWNER_SELECTED = "owner.selected"
 JOIN_TYPES = {
     types.ChannelAdminLogEventActionParticipantJoin: "direct",
     types.ChannelAdminLogEventActionParticipantJoinByInvite: "invite_link",
@@ -36,6 +37,21 @@ JOIN_TYPES = {
 
 class OperatorError(Exception):
     pass
+
+
+def read_account(path: Path, default: int | None = None) -> int | None:
+    try:
+        value = path.read_text(encoding="ascii").strip()
+        account = int(value) if value else default
+    except (OSError, ValueError):
+        return None
+    return account if account is not None and 0 < account < 2**52 else None
+
+
+def session_account(directory: Path, owner: int | None) -> int | None:
+    if not (directory / OWNER_SESSION).is_file():
+        return None
+    return read_account(directory / OWNER_READY, owner)
 
 
 def parse_timestamp(value: str) -> datetime:
@@ -283,17 +299,21 @@ async def run(args, client, database, directory, settings) -> None:
             raise OperatorError(
                 "Войдите под отдельным аккаунтом администратора командой login."
             )
-        if (
-            settings.operator_account_id is not None
-            and me.id != settings.operator_account_id
-        ):
+        expected = (
+            session_account(directory, settings.operator_account_id)
+            or read_account(directory / OWNER_SELECTED)
+            or settings.operator_account_id
+        )
+        if expected is not None and me.id != expected:
             if args.command == "login":
                 await client.log_out()
-            raise OperatorError("Войдите под настроенным аккаунтом владельца канала.")
+            raise OperatorError(
+                "Войдите под выбранным аккаунтом администратора канала."
+            )
         if args.command == "login":
             if settings.operator_channel_id is not None:
                 await channel_access(client, settings.operator_channel_id, remove=True)
-                (directory / OWNER_READY).touch(mode=0o600)
+                (directory / OWNER_READY).write_text(str(me.id), encoding="ascii")
             print(f"Аккаунт администратора подключён · {me.id}")
         elif args.command == "audit":
             now = datetime.now(UTC)

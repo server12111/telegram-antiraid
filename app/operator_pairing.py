@@ -26,6 +26,7 @@ from telethon.sessions import MemorySession, SQLiteSession
 from app.config import DATA_DIR, Settings
 from app.raid_operator import (
     OWNER_READY,
+    OWNER_SELECTED,
     OWNER_SESSION,
     OperatorError,
     channel_access,
@@ -33,6 +34,7 @@ from app.raid_operator import (
     export_candidates,
     open_journal,
     save_audit,
+    session_account,
 )
 
 SOCKET = Path("/run/antiraid-operator/owner.sock")
@@ -45,7 +47,7 @@ def encode_qr(url: str) -> str:
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
-def save_owner_session(directory: Path, memory, channel) -> None:
+def save_owner_session(directory: Path, memory, channel, account: int) -> None:
     with TemporaryDirectory(dir=directory) as stage:
         candidate = Path(stage) / OWNER_SESSION
         persistent = SQLiteSession(str(candidate))
@@ -57,7 +59,9 @@ def save_owner_session(directory: Path, memory, channel) -> None:
         finally:
             persistent.close()
         candidate.replace(directory / OWNER_SESSION)
-        (directory / OWNER_READY).touch(mode=0o600)
+        marker = Path(stage) / OWNER_READY
+        marker.write_text(str(account), encoding="ascii")
+        marker.replace(directory / OWNER_READY)
 
 
 class OwnerOperator:
@@ -71,9 +75,10 @@ class OwnerOperator:
         self.state = "ready" if self.session_available() else "none"
 
     def session_available(self) -> bool:
-        return (self.directory / OWNER_SESSION).is_file() and (
-            self.directory / OWNER_READY
-        ).is_file()
+        return self.connected_account() is not None
+
+    def connected_account(self) -> int | None:
+        return session_account(self.directory, self.settings.operator_account_id)
 
     def client(self, session):
         return TelegramClient(
@@ -86,17 +91,13 @@ class OwnerOperator:
             flood_sleep_threshold=0,
         )
 
-    async def finish(self, client, login) -> None:
+    async def finish(self, client, login, expected: int) -> None:
         accepted = False
         self.state = "waiting"
         try:
             account = await login.wait()
             accepted = True
-            if (
-                not account
-                or account.bot
-                or account.id != self.settings.operator_account_id
-            ):
+            if not account or account.bot or account.id != expected:
                 self.state = "wrong_account"
                 return
             async with asyncio.timeout(15):
@@ -105,7 +106,9 @@ class OwnerOperator:
                 )
             with FileLock(str(self.directory / "operator.lock"), timeout=0):
                 if not self.session_available():
-                    save_owner_session(self.directory, client.session, channel)
+                    save_owner_session(
+                        self.directory, client.session, channel, expected
+                    )
                 else:
                     await client.log_out()
                     accepted = False
@@ -130,13 +133,33 @@ class OwnerOperator:
                     await client.log_out()
             await client.disconnect()
 
-    async def start(self) -> dict:
-        if self.session_available():
+    async def start(self, expected: int) -> dict:
+        connected = self.connected_account()
+        if connected is not None:
             self.state = "ready"
+            if connected == expected:
+                return {"state": "ready"}
+            with FileLock(str(self.directory / "operator.lock"), timeout=0):
+                paired = self.client(str(self.directory / OWNER_SESSION))
+                try:
+                    async with asyncio.timeout(6):
+                        await paired.connect()
+                        user = await paired.get_me()
+                except (AuthKeyError, UnauthorizedError):
+                    user = None
+                finally:
+                    await paired.disconnect()
+                if user and user.id == connected:
+                    return {"state": "connected_other"}
+                self.invalidate_session()
         elif self.state == "ready":
             self.state = "none"
         if self.state == "ready" or (self.attempt and not self.attempt.done()):
             return {"state": self.state}
+        with FileLock(str(self.directory / "operator.lock"), timeout=0):
+            (self.directory / OWNER_SELECTED).write_text(
+                str(expected), encoding="ascii"
+            )
         client = self.client(MemorySession())
         try:
             async with asyncio.timeout(8):
@@ -147,7 +170,7 @@ class OwnerOperator:
             await client.disconnect()
             raise
         self.state = "waiting"
-        self.attempt = asyncio.create_task(self.finish(client, login))
+        self.attempt = asyncio.create_task(self.finish(client, login, expected))
         return {"state": "waiting", "image": image}
 
     async def audit(self, start: datetime, end: datetime) -> dict:
@@ -155,18 +178,15 @@ class OwnerOperator:
         if not now - timedelta(hours=48) <= start < end <= now:
             return {"state": "outside_window"}
         path = self.directory / OWNER_SESSION
-        if not self.session_available():
-            return {"state": "none"}
         with FileLock(str(self.directory / "operator.lock"), timeout=0):
+            expected = self.connected_account()
+            if expected is None:
+                return {"state": "none"}
             client = self.client(str(path))
             try:
                 await client.connect()
                 account = await client.get_me()
-                if (
-                    not account
-                    or account.bot
-                    or account.id != self.settings.operator_account_id
-                ):
+                if not account or account.bot or account.id != expected:
                     return self.invalidate_session()
                 channel = await channel_access(
                     client, self.settings.operator_channel_id, remove=False
@@ -224,7 +244,8 @@ class OwnerOperator:
                         FROM audits a WHERE a.account_id=? AND a.channel_id=? ORDER BY a.id DESC
                         """,
                         (
-                            self.settings.operator_account_id,
+                            self.connected_account()
+                            or self.settings.operator_account_id,
                             self.settings.operator_channel_id,
                         ),
                     )
@@ -260,7 +281,10 @@ class OwnerOperator:
             return {"state": "busy"}
         async with self.lock:
             if action == "start":
-                return await self.start()
+                target = request.get("target", self.settings.operator_account_id)
+                if type(target) is not int or not 0 < target < 2**52:
+                    return {"state": "denied"}
+                return await self.start(target)
             if action == "audit":
                 start = datetime.fromisoformat(request["start"])
                 end = datetime.fromisoformat(request["end"])
