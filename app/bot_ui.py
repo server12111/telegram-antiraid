@@ -572,7 +572,7 @@ def ui_router() -> Router:
             or query.message.chat.id != query.from_user.id
         ):
             return
-        audit_request = query.data.startswith(("opaudit:", "opreport:"))
+        audit_request = query.data.startswith(("opaudit:", "opmembers:", "opreport:"))
         if audit_request:
             await query.answer("Читаю журнал Telegram")
         try:

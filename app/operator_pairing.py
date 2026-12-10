@@ -5,7 +5,7 @@ import logging
 import os
 import sqlite3
 from contextlib import closing, suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -30,11 +30,12 @@ from app.raid_operator import (
     OWNER_SESSION,
     OperatorError,
     channel_access,
-    collect_joins,
+    collect_audit,
     export_candidates,
     open_journal,
     save_audit,
     session_account,
+    snapshot_coverage,
 )
 
 SOCKET = Path("/run/antiraid-operator/owner.sock")
@@ -71,7 +72,7 @@ class OwnerOperator:
         self.lock = asyncio.Lock()
         self.attempt: asyncio.Task | None = None
         self.audit_task: asyncio.Task | None = None
-        self.audit_window: tuple[datetime, datetime] | None = None
+        self.audit_window: tuple[datetime, datetime, bool] | None = None
         self.state = "ready" if self.session_available() else "none"
 
     def session_available(self) -> bool:
@@ -173,9 +174,11 @@ class OwnerOperator:
         self.attempt = asyncio.create_task(self.finish(client, login, expected))
         return {"state": "waiting", "image": image}
 
-    async def audit(self, start: datetime, end: datetime) -> dict:
+    async def audit(
+        self, start: datetime, end: datetime, participants: bool = False
+    ) -> dict:
         now = datetime.now(UTC)
-        if not now - timedelta(hours=48) <= start < end <= now:
+        if not start < end <= now:
             return {"state": "outside_window"}
         path = self.directory / OWNER_SESSION
         with FileLock(str(self.directory / "operator.lock"), timeout=0):
@@ -191,7 +194,9 @@ class OwnerOperator:
                 channel = await channel_access(
                     client, self.settings.operator_channel_id, remove=False
                 )
-                members = await collect_joins(client, channel, start, end)
+                members, snapshot = await collect_audit(
+                    client, channel, start, end, participants=participants
+                )
             except (AuthKeyError, UnauthorizedError):
                 return self.invalidate_session()
             finally:
@@ -204,14 +209,16 @@ class OwnerOperator:
                     start,
                     end,
                     members,
+                    snapshot,
                 )
                 report = self.directory / f"audit-{audit}.csv"
-                export_candidates(database, audit, report)
+                export_candidates(database, audit, report, snapshot)
             encoded = base64.b64encode(report.read_bytes()).decode("ascii")
             return {
                 "state": "audit",
                 "id": audit,
                 "count": len(members),
+                "coverage": snapshot.coverage() if snapshot is not None else None,
                 "file": encoded,
             }
 
@@ -220,10 +227,12 @@ class OwnerOperator:
         (self.directory / OWNER_READY).unlink(missing_ok=True)
         return {"state": self.state}
 
-    async def run_audit(self, start: datetime, end: datetime) -> dict:
+    async def run_audit(
+        self, start: datetime, end: datetime, participants: bool
+    ) -> dict:
         try:
             async with asyncio.timeout(180):
-                return await self.audit(start, end)
+                return await self.audit(start, end, participants)
         except FloodWaitError as issue:
             return {"state": "flood", "seconds": issue.seconds}
         except Timeout:
@@ -256,6 +265,7 @@ class OwnerOperator:
                                 "state": "audit",
                                 "id": audit,
                                 "count": count,
+                                "coverage": snapshot_coverage(database, audit),
                                 "file": base64.b64encode(report.read_bytes()).decode(
                                     "ascii"
                                 ),
@@ -291,19 +301,21 @@ class OwnerOperator:
                 if start.tzinfo is None or end.tzinfo is None:
                     return {"state": "outside_window"}
                 now = datetime.now(UTC)
-                if not now - timedelta(hours=48) <= start < end <= now:
+                if not start < end <= now:
                     return {"state": "outside_window"}
                 if not self.session_available():
                     return {"state": self.state}
                 if self.audit_task and not self.audit_task.done():
                     return {"state": "audit_running"}
+                participants = request.get("participants") is True
+                window = (start, end, participants)
                 if (
-                    self.audit_window == (start, end)
+                    self.audit_window == window
                     and self.audit_status()["state"] == "audit"
                 ):
                     return self.audit_status()
-                self.audit_window = (start, end)
-                self.audit_task = asyncio.create_task(self.run_audit(start, end))
+                self.audit_window = window
+                self.audit_task = asyncio.create_task(self.run_audit(*window))
                 return {"state": "audit_running"}
         return {"state": "denied"}
 

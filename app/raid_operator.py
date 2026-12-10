@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
@@ -15,6 +16,7 @@ from filelock import FileLock, Timeout
 from telethon import TelegramClient, functions, types, utils
 from telethon.errors import (
     BadRequestError,
+    ChatAdminRequiredError,
     FloodWaitError,
     ForbiddenError,
     RPCError,
@@ -37,6 +39,19 @@ JOIN_TYPES = {
 
 class OperatorError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class SubscriberSnapshot:
+    subscribers: dict[int, int | None]
+    total: int | None
+
+    def coverage(self) -> dict:
+        return {
+            "visible": len(self.subscribers),
+            "dated": sum(joined is not None for joined in self.subscribers.values()),
+            "total": self.total,
+        }
 
 
 def read_account(path: Path, default: int | None = None) -> int | None:
@@ -80,6 +95,10 @@ def open_journal(path: Path) -> sqlite3.Connection:
             audit_id INTEGER NOT NULL REFERENCES audits(id), user_id INTEGER NOT NULL,
             joined_at INTEGER NOT NULL, source TEXT NOT NULL,
             PRIMARY KEY (audit_id,user_id)
+        );
+        CREATE TABLE IF NOT EXISTS subscriber_snapshots (
+            audit_id INTEGER PRIMARY KEY REFERENCES audits(id) ON DELETE CASCADE,
+            visible INTEGER NOT NULL, dated INTEGER NOT NULL, total INTEGER
         );
         CREATE TABLE IF NOT EXISTS actions (
             channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined_at INTEGER NOT NULL,
@@ -140,7 +159,70 @@ async def collect_joins(client, channel, start: datetime, end: datetime) -> dict
     return members
 
 
-def save_audit(database, account, channel, start, end, members) -> int:
+async def collect_subscribers(client, channel) -> SubscriberSnapshot:
+    try:
+        full = await client(functions.channels.GetFullChannelRequest(channel))
+        total = full.full_chat.participants_count
+    except (ChatAdminRequiredError, ForbiddenError):
+        total = None
+    subscribers = {}
+    offset = 0
+    while True:
+        page = await client(
+            functions.channels.GetParticipantsRequest(
+                channel,
+                types.ChannelParticipantsRecent(),
+                offset,
+                200,
+                0,
+            )
+        )
+        if not isinstance(page, types.channels.ChannelParticipants):
+            raise OperatorError("Telegram не вернул страницу подписчиков.")
+        if not page.participants:
+            break
+        previous = len(subscribers)
+        for member in page.participants:
+            user = getattr(member, "user_id", None)
+            if (
+                isinstance(member, types.ChannelParticipantBanned)
+                and not member.left
+                and isinstance(member.peer, types.PeerUser)
+            ):
+                user = member.peer.user_id
+            if not user or user <= 0:
+                continue
+            date = member.date if isinstance(member, types.ChannelParticipant) else None
+            subscribers.setdefault(
+                user, int(date.timestamp()) if date is not None else None
+            )
+        if len(subscribers) == previous:
+            break
+        offset += len(page.participants)
+    return SubscriberSnapshot(subscribers, total)
+
+
+async def collect_audit(
+    client, channel, start: datetime, end: datetime, *, participants: bool = False
+) -> tuple[dict, SubscriberSnapshot | None]:
+    if not participants and start >= datetime.now(UTC) - timedelta(hours=48):
+        try:
+            members = await collect_joins(client, channel, start, end)
+        except (ChatAdminRequiredError, ForbiddenError):
+            members = {}
+        if members:
+            return members, None
+    snapshot = await collect_subscribers(client, channel)
+    begin, finish = start.timestamp(), end.timestamp()
+    candidates = {
+        user: (joined, "participant_snapshot")
+        for user, joined in snapshot.subscribers.items()
+        if joined is not None and begin <= joined < finish
+    }
+    return candidates, snapshot
+
+
+def save_audit(database, account, channel, start, end, members, snapshot=None) -> int:
     with database:
         audit = database.execute(
             "INSERT INTO audits(account_id,channel_id,start_at,end_at) VALUES(?,?,?,?)",
@@ -153,21 +235,52 @@ def save_audit(database, account, channel, start, end, members) -> int:
                 for user, (joined, source) in members.items()
             ),
         )
+        if snapshot is not None:
+            coverage = snapshot.coverage()
+            database.execute(
+                "INSERT INTO subscriber_snapshots VALUES(?,?,?,?)",
+                (audit, coverage["visible"], coverage["dated"], coverage["total"]),
+            )
     return audit
 
 
-def export_candidates(database, audit: int, path: Path) -> None:
+def snapshot_coverage(database, audit: int) -> dict | None:
+    if not database.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriber_snapshots'"
+    ).fetchone():
+        return None
+    row = database.execute(
+        "SELECT visible,dated,total FROM subscriber_snapshots WHERE audit_id=?",
+        (audit,),
+    ).fetchone()
+    return dict(zip(("visible", "dated", "total"), row)) if row is not None else None
+
+
+def export_candidates(database, audit: int, path: Path, snapshot=None) -> None:
     with TemporaryDirectory(dir=path.parent) as stage:
         staged = Path(stage) / path.name
         with staged.open("x", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
             writer.writerow(AUDIT_FIELDS)
-            for row in database.execute(
+            candidates = database.execute(
                 "SELECT user_id,joined_at,source FROM candidates WHERE audit_id=? ORDER BY joined_at,user_id",
                 (audit,),
-            ):
+            ).fetchall()
+            for row in candidates:
                 joined = datetime.fromtimestamp(row["joined_at"], UTC).isoformat()
                 writer.writerow((row["user_id"], joined, row["source"], ""))
+            if snapshot is not None:
+                in_window = {row["user_id"] for row in candidates}
+                for user, timestamp in snapshot.subscribers.items():
+                    if user not in in_window:
+                        joined = (
+                            datetime.fromtimestamp(timestamp, UTC).isoformat()
+                            if timestamp is not None
+                            else ""
+                        )
+                        writer.writerow(
+                            (user, joined, "participant_snapshot_other", "")
+                        )
         os.link(staged, path)
 
 
@@ -317,9 +430,9 @@ async def run(args, client, database, directory, settings) -> None:
             print(f"Аккаунт администратора подключён · {me.id}")
         elif args.command == "audit":
             now = datetime.now(UTC)
-            if not now - timedelta(hours=48) <= args.start < args.end <= now:
+            if not args.start < args.end <= now:
                 raise OperatorError(
-                    "Выберите завершившийся интервал внутри последних 48 часов."
+                    "Выберите завершившийся интервал с началом до конца."
                 )
             reference = (
                 int(args.channel)
@@ -332,7 +445,9 @@ async def run(args, client, database, directory, settings) -> None:
                 and utils.get_peer_id(channel) != settings.operator_channel_id
             ):
                 raise OperatorError("Этот оператор привязан к другому каналу.")
-            members = await collect_joins(client, channel, args.start, args.end)
+            members, snapshot = await collect_audit(
+                client, channel, args.start, args.end, participants=args.participants
+            )
             audit = save_audit(
                 database,
                 me.id,
@@ -340,9 +455,19 @@ async def run(args, client, database, directory, settings) -> None:
                 args.start,
                 args.end,
                 members,
+                snapshot,
             )
             path = directory / f"audit-{audit}.csv"
-            export_candidates(database, audit, path)
+            export_candidates(database, audit, path, snapshot)
+            if snapshot is not None:
+                total = (
+                    snapshot.total
+                    if snapshot.total is not None
+                    else "неизвестного количества"
+                )
+                print(
+                    f"Текущий список Telegram · получено {len(snapshot.subscribers)} из {total}."
+                )
             print(f"Аудит №{audit} · {len(members)} вступивших. CSV · {path}")
         else:
             audit = database.execute(
@@ -391,6 +516,11 @@ def main() -> None:
     audit.add_argument("--channel", required=True)
     audit.add_argument("--from", dest="start", required=True, type=parse_timestamp)
     audit.add_argument("--to", dest="end", required=True, type=parse_timestamp)
+    audit.add_argument(
+        "--participants",
+        action="store_true",
+        help="Проверить текущий список подписчиков",
+    )
     apply = commands.add_parser("apply", help="Обработать подтверждённый CSV")
     apply.add_argument("audit", type=int)
     args = parser.parse_args()

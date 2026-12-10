@@ -19,7 +19,15 @@ from app.operator_pairing import send_request
 from app.raid_operator import parse_timestamp
 from app.telegram_ui import keyboard, screen
 
-OPERATOR_ACTIONS = {"opaccount", "opselect", "opqr", "opstatus", "opaudit", "opreport"}
+OPERATOR_ACTIONS = {
+    "opaccount",
+    "opselect",
+    "opqr",
+    "opstatus",
+    "opaudit",
+    "opmembers",
+    "opreport",
+}
 OPERATOR_PICKER_ID = -1
 STATES = {
     "none": "Аккаунт ещё не подключён. Запросите QR-код.",
@@ -29,7 +37,7 @@ STATES = {
     "connected_other": "Другой аккаунт уже подключён. Завершите его сессию в Telegram → Настройки → Устройства и выберите новый аккаунт снова.",
     "wrong_account": "QR подтвердил другой аккаунт. Выберите нужный аккаунт и запросите новый QR.",
     "two_factor": "Telegram запрашивает пароль двухэтапной защиты. Для такого входа используйте личный SSH-терминал.",
-    "outside_window": "Этот интервал вышел за пределы 48 часов в журнале Telegram.",
+    "outside_window": "Укажите завершившийся интервал и часовой пояс.",
     "reauthorize": "Сессия Telegram закончилась. Подключите аккаунт снова.",
     "busy": "Предыдущая операция ещё выполняется.",
     "audit_running": "Собираю вступления из журнала Telegram. Через несколько секунд откройте отчёт.",
@@ -50,12 +58,32 @@ def operator_enabled(settings: Settings | None, channel: dict, actor: int) -> bo
 
 async def send_audit_result(message: Message, chat_id: int, result: dict) -> None:
     if result["state"] == "audit":
+        coverage = result.get("coverage")
+        if coverage is None:
+            caption = f"Аудит №{result['id']} · журнал Telegram. Вступлений в интервале · {result['count']}."
+        else:
+            total = coverage["total"]
+            scope = (
+                f"{coverage['visible']} из {total}"
+                if total is not None
+                else f"{coverage['visible']} (общее число неизвестно)"
+            )
+            partial = (
+                "Охват частичный. "
+                if total is not None and coverage["visible"] < total
+                else ""
+            )
+            caption = (
+                f"Аудит №{result['id']} · текущий список подписчиков.\n"
+                f"Получено · {scope}. С датой вступления · {coverage['dated']}.\n"
+                f"{partial}Вступили в выбранном интервале · {result['count']}. CSV для проверки."
+            )
         await message.answer_document(
             BufferedInputFile(
                 base64.b64decode(result["file"]),
                 filename=f"audit-{result['id']}.csv",
             ),
-            caption=f"Аудит №{result['id']} · вступивших {result['count']}. CSV для проверки.",
+            caption=caption,
             protect_content=True,
         )
         return
@@ -158,6 +186,7 @@ async def operator_menu(
         ],
         [("QR для владельца", f"opqr:{chat_id}")],
         [("Выгрузить вступления", f"opaudit:{chat_id}")] if audit_available else [],
+        [("Список подписчиков", f"opmembers:{chat_id}")] if audit_available else [],
         [("Проверить выгрузку", f"opreport:{chat_id}")],
         back,
     )
@@ -194,7 +223,7 @@ async def operator_menu(
         body = await send_login_qr(query.message, chat_id, result, "владелец канала")
         if body is None:
             return
-    elif action == "opaudit":
+    elif action in {"opaudit", "opmembers"}:
         if not audit_available:
             raise Denied("Интервал аудита пока не задан.")
         result = await send_request(
@@ -203,6 +232,7 @@ async def operator_menu(
             actor,
             start=settings.operator_audit_start.isoformat(),
             end=settings.operator_audit_end.isoformat(),
+            participants=action == "opmembers",
         )
         await send_audit_result(query.message, chat_id, result)
         return
