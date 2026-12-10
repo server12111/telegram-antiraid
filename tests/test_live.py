@@ -30,20 +30,16 @@ def test_detection_scenarios(history, count, expected, alert):
 
 
 @pytest.mark.parametrize(
-    "available,deleted,bot,scam,fake,result",
+    "available,deleted,bot,result",
     [
-        (False, False, False, False, False, "recheck"),
-        (True, True, False, False, False, "deleted"),
-        (True, False, True, False, False, "allow"),
-        (True, False, False, False, False, "allow"),
-        (True, False, False, False, True, "review"),
-        (True, False, False, True, False, "review"),
+        (False, False, False, "recheck"),
+        (True, True, False, "deleted"),
+        (True, False, True, "allow"),
+        (True, False, False, "allow"),
     ],
 )
-def test_profile_decisions(available, deleted, bot, scam, fake, result):
-    assessment = profile_assessment(
-        available=available, deleted=deleted, bot=bot, scam=scam, fake=fake
-    )
+def test_profile_decisions(available, deleted, bot, result):
+    assessment = profile_assessment(available=available, deleted=deleted, bot=bot)
     assert assessment.action == result
 
 

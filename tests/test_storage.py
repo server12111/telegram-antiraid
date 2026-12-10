@@ -159,15 +159,15 @@ async def test_upgrade_preserves_existing_review_and_deepscan_progress(settings)
     db = Database(settings.database_path)
     location = Path(__file__).resolve().parents[1] / "app/database/migrations"
 
-    def first_release(connection):
+    def migrate(connection, version):
         config = Config()
         config.set_main_option("script_location", str(location).replace("%", "%%"))
         config.attributes["connection"] = connection
-        migrations.upgrade(config, "0004")
+        migrations.upgrade(config, version)
 
     try:
         async with db.transaction() as connection:
-            await connection.run_sync(first_release)
+            await connection.run_sync(migrate, "0004")
         await db.write(
             "INSERT INTO chats(id,kind,title,connected_at) VALUES(-1001,'supergroup','Existing',1)"
         )
@@ -179,9 +179,23 @@ async def test_upgrade_preserves_existing_review_and_deepscan_progress(settings)
         await db.write(
             "UPDATE scan_progress SET page_offset=200 WHERE job_id=:id", id=job
         )
+        async with db.transaction() as connection:
+            await connection.run_sync(migrate, "0007")
+        await db.write("""
+            INSERT INTO scan_members VALUES
+            (1,10,300,0,0,1,'review','["Метки Telegram: SCAM"]'),
+            (1,11,300,0,0,1,'review','["Метки Telegram: FAKE"]'),
+            (1,12,300,0,0,1,'review','["Сходство аватарок"]')
+        """)
+        await db.write("INSERT INTO detection_clusters VALUES(1,1,300,12,3)")
+        await db.write("""
+            INSERT INTO moderation_confirmations(token,chat_id,target_id,actor_id,action,expires_at,scan_job_id)
+            VALUES('old-scan',-1001,11,1,'remove',9999999999,1),
+                  ('unban',-1001,12,1,'unban',9999999999,NULL)
+        """)
         await db.initialize()
         assert await db.one("SELECT version_num FROM alembic_version") == {
-            "version_num": "0007"
+            "version_num": "0008"
         }
         assert await db.one("SELECT page_offset,revision FROM scan_progress") == {
             "page_offset": 200,
@@ -191,6 +205,11 @@ async def test_upgrade_preserves_existing_review_and_deepscan_progress(settings)
             "user_id": 123,
             "action": "review",
         }
+        assert await db.rows("SELECT user_id FROM scan_members WHERE assessment='review'") == [
+            {"user_id": 12}
+        ]
+        assert await db.rows("SELECT token FROM moderation_confirmations") == [{"token": "unban"}]
+        assert await db.rows("SELECT id FROM detection_clusters") == []
         assert await db.rows("PRAGMA foreign_key_check") == []
     finally:
         await db.close()

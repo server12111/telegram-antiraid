@@ -30,7 +30,6 @@ from app.chats import (
 )
 from app.config import Settings
 from app.database import Database, execute
-from app.detection import TELEGRAM_PROFILE_LABEL
 from app.moderation import Moderation
 from app.scans import report, save_report, set_scan_state, start_scan
 from app.telegram_ui import chat_picker_button, field, inline_button, keyboard, screen
@@ -99,14 +98,7 @@ def confirmation_dialog(
     if action == "remove":
         lines.append("Участник сможет вступить снова через 5 минут.")
     if action != "unban":
-        if intent.get("scan_job_id") is not None:
-            lines.append(
-                f"Основание · метка SCAM или FAKE от Telegram, DeepScan №{intent['scan_job_id']}."
-            )
-        else:
-            lines.append(
-                "Перед подтверждением проверьте исходное сообщение и его автора."
-            )
+        lines.append("Перед подтверждением проверьте исходное сообщение и его автора.")
         if intent["chat_kind"] in {"supergroup", "channel"}:
             lines.append("Telegram может удалить сообщения этого участника.")
     lines.append("Подтверждение действует 3 минуты.")
@@ -211,7 +203,7 @@ def summary_text(summary: dict) -> Text:
     if partial:
         lines.extend([f"Telegram предоставил {received} из {expected} участников.", ""])
     lines.append(
-        "Исключение из отчёта доступно после проверки и подтверждения администратора."
+        "DeepScan только анализирует аудиторию. Исключение участников выполняет администратор."
     )
     if summary["error"]:
         lines.extend(["", summary["error"]])
@@ -582,11 +574,8 @@ async def navigate(
         "clusters",
         "profiles",
         "cluster",
-        "scanremove",
     }:
-        await scan_menu(
-            query, db, settings, moderation, chat_id, actor, action, tail, back
-        )
+        await scan_menu(query, db, settings, chat_id, actor, action, tail, back)
     elif action in {"settings", "mode", "toggle", "disconnect", "purge", "cancelpurge"}:
         await settings_menu(query, db, bot, settings, chat, actor, action, tail, back)
     elif action in {"ban", "remove", "unban"}:
@@ -646,9 +635,7 @@ async def list_chats(
     )
 
 
-async def scan_menu(
-    query, db, settings, moderation, chat, actor, action, tail, back
-) -> None:
+async def scan_menu(query, db, settings, chat, actor, action, tail, back) -> None:
     if action == "newscan":
         if not settings.api_id or not settings.api_hash:
             raise Denied("Для DeepScan задайте API_ID и API_HASH в окружении бота.")
@@ -670,30 +657,13 @@ async def scan_menu(
             )
             return
         job = latest["id"]
-    elif (
-        len(tail) == 1
-        or action in {"cluster", "profiles", "scanremove"}
-        and len(tail) == 2
-    ):
+    elif len(tail) == 1 or action == "cluster" and len(tail) == 2:
         job = integer(tail[0], positive=True)
     else:
         raise Denied("Укажите аудит.")
     summary = await report(db, chat, job)
     if not summary:
         raise Denied("Аудит не найден в этом чате.")
-    if action == "scanremove":
-        if len(tail) != 2:
-            raise Denied("Выберите профиль в отчёте DeepScan.")
-        intent = await moderation.prepare(
-            chat,
-            actor,
-            "remove",
-            scan_job_id=job,
-            target=integer(tail[1], positive=True),
-        )
-        text, markup = confirmation_dialog(chat, intent, "remove")
-        await display(query, text, markup)
-        return
     if action in {"pause", "resume", "cancel"}:
         await set_scan_state(db, chat, job, actor, action)
         summary = await report(db, chat, job)
@@ -742,42 +712,17 @@ async def scan_menu(
                 for r in records
             ]
         else:
-            after = integer(tail[1], positive=True) if len(tail) == 2 else 0
             records = await db.rows(
                 """
-                SELECT user_id,reasons,joined_at,contacted_profile,deleted,is_bot FROM scan_members
-                WHERE job_id=:job AND user_id>:after AND assessment IN ('review','deleted')
-                ORDER BY user_id LIMIT 11
+                SELECT user_id,reasons FROM scan_members WHERE job_id=:job AND assessment IN ('review','deleted')
+                ORDER BY assessment DESC,user_id LIMIT 20
             """,
                 job=job,
-                after=after,
             )
-            lines = []
-            for profile in records[:10]:
-                user = profile["user_id"]
-                reasons = json.loads(profile["reasons"])
-                lines.append(f"{user} · {', '.join(reasons)}")
-                if (
-                    summary["status"] == "done"
-                    and profile["joined_at"] is not None
-                    and profile["contacted_profile"]
-                    and not (profile["deleted"] or profile["is_bot"])
-                    and any(
-                        reason.startswith(TELEGRAM_PROFILE_LABEL) for reason in reasons
-                    )
-                ):
-                    cluster_buttons.append(
-                        [
-                            (
-                                "Проверить исключение · " + str(user),
-                                f"scanremove:{chat}:{job}:{user}",
-                            )
-                        ]
-                    )
-            if len(records) > 10:
-                cluster_buttons.append(
-                    [("Далее", f"profiles:{chat}:{job}:{records[9]['user_id']}")]
-                )
+            lines = [
+                f"{r['user_id']} · {', '.join(json.loads(r['reasons']))}"
+                for r in records
+            ]
         await display(
             query,
             screen(

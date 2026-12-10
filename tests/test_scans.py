@@ -25,9 +25,7 @@ def scanned(user, joined=None, *, available=True, deleted=False):
         deleted,
         False,
         available,
-        profile_assessment(
-            available=available, deleted=deleted, bot=False, scam=False, fake=False
-        ),
+        profile_assessment(available=available, deleted=deleted, bot=False),
     )
 
 
@@ -237,13 +235,17 @@ async def test_mtproto_restricted_members_and_unavailable_avatar_are_handled(set
             ),
         ],
         chats=[],
-        users=[types.User(8, photo=types.UserProfilePhoto(1, 2)), types.User(9)],
+        users=[
+            types.User(8, photo=types.UserProfilePhoto(1, 2), scam=True, fake=True),
+            types.User(9),
+        ],
     )
     mtproto.client = remote
     mtproto.verified_session = True
     page = await mtproto.page(-1000000000001, "supergroup", None, 0)
     assert [user.user_id for user in page.members] == [8]
     assert page.consumed == 2 and page.members[0].photo is None
+    assert page.members[0].assessment.action == "allow"
     remote.return_value = types.channels.ChannelParticipantsNotModified()
     with pytest.raises(ValueError, match="no participant page"):
         await mtproto.page(-1000000000001, "supergroup", None, 2)

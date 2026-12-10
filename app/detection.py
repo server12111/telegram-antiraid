@@ -47,27 +47,15 @@ class Assessment:
     reasons: tuple[str, ...]
 
 
-TELEGRAM_PROFILE_LABEL = "Метки Telegram: "
-
-
-def profile_assessment(
-    *, available: bool, deleted: bool, bot: bool, scam: bool, fake: bool
-) -> Assessment:
+def profile_assessment(*, available: bool, deleted: bool, bot: bool) -> Assessment:
     if not available:
         return Assessment(0, "low", "recheck", ("Профиль недоступен",))
     if deleted:
         return Assessment(
             0, "high", "deleted", ("Telegram пометил аккаунт как удалённый",)
         )
-    if scam or fake:
-        labels = [
-            label for label, present in (("SCAM", scam), ("FAKE", fake)) if present
-        ]
-        return Assessment(
-            35, "medium", "review", (TELEGRAM_PROFILE_LABEL + ", ".join(labels),)
-        )
     if bot:
-        return Assessment(0, "high", "allow", ("Официальный бот Telegram",))
+        return Assessment(0, "high", "allow", ("Бот по данным Telegram",))
     return Assessment(0, "low", "allow", ())
 
 

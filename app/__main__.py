@@ -77,7 +77,7 @@ async def run(settings: Settings, *, check_storage: bool) -> None:
                 settings=settings,
                 scanner=scanner,
                 live=LiveProtection(db, settings.join_windows),
-                moderation=Moderation(db, bot, settings, mtproto),
+                moderation=Moderation(db, bot, settings),
             )
             dp.include_router(event_router())
             dp.include_router(ui_router())
